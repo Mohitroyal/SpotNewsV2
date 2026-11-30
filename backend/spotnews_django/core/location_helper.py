@@ -3,6 +3,47 @@ RAW_LOGO_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAABkAAAAJlCAIAA
 
 import re
 
+INVALID_LOC_WORDS = {
+    # Toll / Transport / Facilities
+    'టోల్', 'టోల్‌గేట్', 'టోల్ గేట్', 'టోల్ ప్లాజా', 'ప్లాజా', 'గేట్', 'గేటు',
+    'బస్టాండ్', 'బస్ స్టాండ్', 'స్టాండ్', 'రైల్వే స్టేషన్', 'స్టేషన్', 'ఎయిర్‌పోర్ట్', 'విమానాశ్రయం',
+    'వంతెన', 'బ్రిడ్జి', 'ఫ్లైఓవర్', 'సిగ్నల్', 'రోడ్డు', 'రహదారి', 'హైవే', 'చెక్ పోస్ట్', 'చెక్ పోస్టు', 'చెక్పోస్ట్', 'చెక్పోస్టు', 'డిపో', 'బైపాస్',
+    # Buildings / Establishments
+    'కార్యాలయం', 'ఆఫీస్', 'ఆఫీసు', 'పోలీస్ స్టేషన్', 'పీఎస్', 'ఠాణా', 'దవాఖాన', 'హాస్పిటల్', 'ఆసుపత్రి',
+    'పాఠశాల', 'బడి', 'కళాశాల', 'కాలేజ్', 'యూనివర్సిటీ',
+    'గుడి', 'ఆలయం', 'చర్చి', 'మసీదు', 'ఇల్లు', 'ఇంటి', 'నివాసం', 'షాపు', 'షాప్', 'దుకాణం', 'హోటల్', 'లాడ్జ్',
+    'బ్యాంక్', 'బ్యాంకు', 'ఫ్యాక్టరీ', 'కంపెనీ', 'ప్లాంట్', 'పార్కు', 'థియేటర్', 'గోడౌన్', 'మార్కెట్', 'రైతు బజార్',
+    # Junctions / Bounds / Words
+    'కూడలి', 'చౌరస్తా', 'సెంటర్', 'వృత్తం', 'సర్కిల్', 'జంక్షన్', 'ప్రాంతం', 'పరిసరాలు', 'తీరం', 'గట్టు', 'ఒడ్డు',
+    'చెరువు', 'నది', 'వాగు', 'కాలువ', 'సమీపం', 'ఎదురు', 'దగ్గర', 'పక్కన', 'పరిధి', 'పరిధిలో', 'పరిధిలోని',
+    # Events / Accidents / Incidents
+    'ప్రమాదం', 'రోడ్డు ప్రమాదం', 'సంఘటన', 'ఘటన', 'వివాదం', 'ఘర్షణ', 'దాడి', 'కేసు', 'విచారణ',
+    'ఆందోళన', 'ధర్నా', 'సమ్మె', 'సభ', 'సమావేశం', 'ర్యాలీ', 'ఎన్నికలు', 'ఎన్నికల', 'పోటీ', 'పోరు',
+    'ఫలితం', 'ఫలితాలు', 'విషయం', 'సమయం', 'సందర్భం', 'నేపథ్యం', 'రాజకీయం', 'విధానం', 'రంగం',
+    'పరిస్థితి', 'పరిస్థితులు', 'పరిస్థితుల్లో', 'వరుస', 'మధ్య', 'చివరి', 'మొదటి', 'తాజా', 'దేశం', 'రాష్ట్రం', 'జిల్లా', 'ప్రపంచం',
+    'వివరాలు', 'వార్త', 'వార్తలు', 'బ్రేకింగ్', 'అప్‌డేట్', 'అప్డేట్', 'నోట్', 'గమనిక', 'ముఖ్య',
+    # People / Pronouns
+    'మంత్రి', 'సీఎం', 'పీఎం', 'ఎమ్మెల్యే', 'ఎంపీ', 'కలెక్టర్', 'అధికారి', 'ఐఏఎస్', 'ఐపీఎస్', 'ఎస్పీ', 'డీఎస్పీ', 'సీఐ', 'ఎస్సై',
+    'పోలీసులు', 'వైద్యులు', 'డాక్టర్', 'నాయకులు', 'సిబ్బంది', 'ప్రజలు', 'రైతులు', 'విద్యార్థులు', 'యువకుడు', 'యువతి', 'మహిళ', 'వ్యక్తి',
+    'బాధితుడు', 'నిందితుడు', 'ఆయన', 'ఆమె', 'వారు', 'వీరు', 'వీరి', 'వారి', 'నా', 'మా', 'తమ', 'తన', 'ఎవరి', 'అతని', 'ఇతని',
+    'ఇలాంటి', 'ఇందు', 'అందు', 'ఈ', 'ఆ', 'సదరు', 'స్థానిక', 'మేజర్', 'గ్రామ',
+    # Administrative
+    'all', 'all districts', 'all mandals', 'rti express', 'toll', 'toll gate', 'toll plaza', 'update', 'breaking', 'news', 'district', 'state', 'today', 'yesterday',
+    'అన్ని', 'అన్ని జిల్లాలు', 'అన్ని మండలాలు', 'ఆంధ్రప్రదేశ్', 'తెలంగాణ'
+}
+
+KNOWN_CITIES_DISTRICTS = [
+    'విజయవాడ', 'విశాఖపట్నం', 'అమరావతి', 'గుంటూరు', 'కర్నూలు', 'నెల్లూరు', 'కడప', 'తిరుపతి', 'కాకినాడ',
+    'రాజమండ్రి', 'ఏలూరు', 'ఒంగోలు', 'అనంతపురం', 'విజయనగరం', 'శ్రీకాకుళం', 'నంద్యాల', 'బాపట్ల', 'పల్నాడు',
+    'అనకాపల్లి', 'కోనసీమ', 'అన్నమయ్య', 'సత్యసాయి', 'మన్యం', 'హైదరాబాద్', 'వరంగల్', 'ఖమ్మం', 'కరీంనగర్',
+    'నిజామాబాద్', 'నల్గొండ', 'మహబూబ్‌నగర్', 'ఆదిలాబాద్', 'సిద్దిపేట', 'సంగారెడ్డి', 'జగిత్యాల', 'మంచిర్యాల',
+    'సూర్యాపేట', 'జనగామ', 'భద్రాద్రి', 'కొత్తగూడెం', 'గద్వాల', 'కామారెడ్డి', 'ఆసిఫాబాద్', 'మెదక్', 'ములుగు',
+    'నాగర్‌కర్నూల్', 'నారాయణపేట', 'నిర్మల్', 'పెద్దపల్లి', 'సిరిసిల్ల', 'వికారాబాద్', 'వనపర్తి', 'భువనగిరి',
+    'మేడ్చల్', 'రంగారెడ్డి', 'హనుమకొండ', 'మచిలీపట్నం', 'తెనాలి', 'భీమవరం', 'హిందూపురం', 'తాడేపల్లిగూడెం',
+    'గుడివాడ', 'నరసరావుపేట', 'ధర్మవరం', 'మదనపల్లె', 'చిలకలూరిపేట', 'మంగళగిరి', 'తాడేపల్లి', 'మార్కాపురం',
+    'కందుకూరు', 'కోవ్వూరు', 'తణుకు', 'రాయచోటి', 'పుంగనూరు', 'శ్రీకాళహస్తి', 'పుట్టపర్తి', 'ఆదోని', 'ఎమ్మిగనూరు'
+]
+
 def clean_html(s):
     if not s: return ''
     s = re.sub(r'<[^>]+>', ' ', str(s))
@@ -10,6 +51,18 @@ def clean_html(s):
     s = re.sub(r'[\u00a0\u200b\ufeff]', ' ', s)
     s = re.sub(r'[\r\n\t\v\f]+', ' ', s)
     return re.sub(r'\s+', ' ', s).strip()
+
+def is_valid_loc(loc):
+    if not loc or not isinstance(loc, str):
+        return False
+    t = loc.strip()
+    if len(t) < 2:
+        return False
+    if t.lower() in INVALID_LOC_WORDS or t in INVALID_LOC_WORDS:
+        return False
+    if re.search(r'\s+(?:టోల్|ప్లాజా|గేట్|గేటు|స్టేషన్|కార్యాలయం|ఆఫీస్|ఆసుపత్రి|హాస్పిటల్|పరిధి|పరిధిలో|పరిధిలోని)$', t):
+        return False
+    return True
 
 def extract_exact_location(data):
     cl = data.get('custom_layout') or {}
@@ -20,6 +73,7 @@ def extract_exact_location(data):
         except Exception:
             cl = {}
 
+    # 1. Direct candidate fields
     candidates = [
         data.get('pinpoint'), cl.get('pinpoint'),
         data.get('exact_location'), cl.get('exact_location'), cl.get('exactLocation'),
@@ -31,11 +85,10 @@ def extract_exact_location(data):
         data.get('place'), cl.get('place'),
         data.get('location'), cl.get('location'),
     ]
-    ignored = re.compile(r'^(all|all\s*districts|all\s*mandals|rti\s*express|ఆంధ్రప్రదేశ్|తెలంగాణ|అన్ని|అన్ని\s*జిల్లాలు|అన్ని\s*మండలాలు)$', re.I)
     for c in candidates:
         if c and isinstance(c, str):
             t = c.strip()
-            if t and not ignored.match(t):
+            if is_valid_loc(t):
                 return t
 
     headline = clean_html(data.get('headline') or cl.get('headline') or '')
@@ -45,58 +98,86 @@ def extract_exact_location(data):
 
     TELUGU_CHAR = r'[A-Za-z0-9\u0C00-\u0C7F\u200C\u200D]'
 
+    # 2. High-precision extraction from Headline
     if headline:
+        # 2a. Headline location before panchayat/mandal/village/municipality
         admin_match = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})\s+(?:మేజర్\s+గ్రామపంచాయతీ|గ్రామపంచాయతీ|పంచాయతీ|మండలం|మున్సిపాలిటీ|గ్రామం)(?:లో| పరిధిలో)?', headline)
-        if admin_match:
-            loc = admin_match.group(1).strip()
-            if not re.match(r'^(ఈ|ఆ|సదరు|స్థానిక|గ్రామ|మేజర్)$', loc):
-                return loc
+        if admin_match and is_valid_loc(admin_match.group(1)):
+            return admin_match.group(1).strip()
 
-        loc_in_match = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})లో(?:\s|$)', headline)
-        if loc_in_match:
-            cand = loc_in_match.group(1).strip()
-            non_loc = re.compile(r'^(ఇందు|అందు|ఇలాంటి|సమయం|సందర్భం|నేపథ్యం|రాజకీయం|విధానం|రంగం|పరిస్థితు|పరిస్థితుల్లో|ఫలితం|వరుస|విషయం|మధ్య|చివరి|మొదటి|తాజా|దేశం|రాష్ట్రం|జిల్లా|ప్రపంచం)$')
-            if not non_loc.match(cand) and len(cand) >= 2:
-                return cand
+        # 2b. Facility before 'వద్ద' in headline (e.g. 'వెంకటపాలెం టోల్ ప్లాజా వద్ద')
+        fac_hl = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})\s+(?:టోల్\s*ప్లాజా|టోల్\s*గేట్|టోల్‌గేట్|బస్టాండ్|బస్\s*స్టాండ్|రైల్వే\s*స్టేషన్|పోలీస్\s*స్టేషన్|ఆసుపత్రి|హాస్పిటల్|కూడలి|చౌరస్తా|వంతెన|ఫ్లైఓవర్|చెక్‌పోస్ట్|చెక్\s*పోస్ట్)\s+వద్ద', headline)
+        if fac_hl and is_valid_loc(fac_hl.group(1)):
+            return fac_hl.group(1).strip()
 
+        # 2c. Headline `<Place> వద్ద`
         loc_vadda = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})\s+వద్ద(?:\s|$)', headline)
-        if loc_vadda:
+        if loc_vadda and is_valid_loc(loc_vadda.group(1)):
             return loc_vadda.group(1).strip()
 
+        # 2d. Headline `<Place>లో`
+        loc_in_match = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})లో(?:\s|$)', headline)
+        if loc_in_match and is_valid_loc(loc_in_match.group(1)):
+            return loc_in_match.group(1).strip()
+
+    # 3. Extract from body opening / dateline
     if body_text:
+        # 3a. Parentheses mandal dateline: 'కూచివాడ(నాయుడుపేట మండలం):'
         paren = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24}\s*\([A-Za-z0-9\u0C00-\u0C7F\u200C\u200D\s]{2,28}\))\s*[:–—\-]', body_text)
-        if paren:
+        if paren and is_valid_loc(paren.group(1)):
             return paren.group(1).strip()
 
-        staffer = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s+(?:జిల్లా\s+స్టాఫర్|స్టాఫ్\s*రిపోర్టర్|విలేకరి|ప్రతినిధి|బ్యూరో)', body_text, re.I)
-        if staffer:
-            p = staffer.group(1).strip()
-            if len(p) >= 2 and not re.match(r'^(మన|ఈ|ప్రత్యేక|ముఖ్య)$', p):
-                return p
+        # 3b. Simple colon dateline: 'అమరావతి:' or 'విజయవాడ:'
+        simple = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*[:–—\-]', body_text)
+        if simple and is_valid_loc(simple.group(1)):
+            return simple.group(1).strip()
 
+        # 3c. Date dateline: 'ఆదోని, నవంబర్ 28:'
         date_loc = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*,\s*(?:నవంబర్|డిసెంబర్|జనవరి|ఫిబ్రవరి|మార్చి|ఏప్రిల్|మే|జూన్|జూలై|ఆగస్టు|సెప్టెంబర్|అక్టోబర్|నవంబరు|డిసెంబరు|\d{1,2})', body_text, re.I)
-        if date_loc:
+        if date_loc and is_valid_loc(date_loc.group(1)):
             return date_loc.group(1).strip()
 
-        simple = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*[:–—\-]', body_text)
-        if simple:
-            loc = simple.group(1).strip()
-            not_loc = re.compile(r'^(గమనిక|ముఖ్య|నోట్|update|breaking|నవంబర్|డిసెంబర్|జనవరి|ఫిబ్రవరి|మార్చి|ఏప్రిల్|మే|జూన్|జూలై|ఆగస్టు|సెప్టెంబర్|అక్టోబర్|సోమవారం|మంగళవారం|బుధవారం|గురువారం|శుక్రవారం|శనివారం|ఆదివారం)$', re.I)
-            if not not_loc.match(loc) and len(loc) >= 2:
-                return loc
+        # 3d. Staffer / reporter dateline: 'మార్కాపురం జిల్లా స్టాఫర్...'
+        staffer = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s+(?:జిల్లా\s+స్టాఫర్|స్టాఫ్\s*రిపోర్టర్|విలేకరి|ప్రతినిధి|బ్యూరో)', body_text, re.I)
+        if staffer and is_valid_loc(staffer.group(1)):
+            return staffer.group(1).strip()
 
-        body_village = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:మేజర్\s+గ్రామపంచాయతీ|గ్రామపంచాయతీ|పంచాయతీ|మండలం|మున్సిపాలిటీ)(?:లోని| పరిధిలోని|లో)?', body_text)
-        if body_village:
-            loc = body_village.group(1).strip()
-            if not re.match(r'^(ఈ|ఆ|సదరు|స్థానిక|గ్రామ|మేజర్)$', loc):
-                return loc
+        # 3e. Facility before 'వద్ద' in first 250 chars of body:
+        # e.g. 'వెంకటపాలెం టోల్ ప్లాజా వద్ద' -> 'వెంకటపాలెం'
+        fac_body = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:టోల్\s*ప్లాజా|టోల్\s*గేట్|టోల్‌గేట్|బస్టాండ్|బస్\s*స్టాండ్|రైల్వే\s*స్టేషన్|పోలీస్\s*స్టేషన్|ఆసుపత్రి|హాస్పిటల్|కూడలి|చౌరస్తా|వంతెన|ఫ్లైఓవర్|చెక్‌పోస్ట్|చెక్\s*పోస్ట్)\s+వద్ద', body_text[:250])
+        if fac_body and is_valid_loc(fac_body.group(1)):
+            return fac_body.group(1).strip()
 
-    dist = data.get('district') or cl.get('district')
-    if dist and isinstance(dist, str) and dist.strip() and not re.match(r'^(all|all\s*districts|అన్ని\s*జిల్లాలు)$', dist.strip(), re.I):
+        # 3f. Area / Jurisdiction at start of body:
+        # e.g. 'విజయవాడ బైపాస్ పరిధిలోని వెంకటపాలెం' -> prefers spot 'వెంకటపాలెం' or area 'విజయవాడ'
+        jurisdiction = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*(?:బైపాస్|రూరల్|అర్బన్|టౌన్)?\s+పరిధిలోని\s*(' + TELUGU_CHAR + r'{2,24})?', body_text[:250])
+        if jurisdiction:
+            spot = jurisdiction.group(2)
+            area = jurisdiction.group(1)
+            if spot and is_valid_loc(spot):
+                return spot.strip()
+            if area and is_valid_loc(area):
+                return area.strip()
+
+        # 3g. Body village / panchayat / mandal
+        body_village = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:మేజర్\s+గ్రామపంచాయతీ|గ్రామపంచాయతీ|పంచాయతీ|మండలం|మున్సిపాలిటీ)(?:లోని| పరిధిలోని|లో)?', body_text[:350])
+        if body_village and is_valid_loc(body_village.group(1)):
+            return body_village.group(1).strip()
+
+        # 3h. Known district / major city match in opening 200 chars of body
+        first_chunk = body_text[:200]
+        for city in KNOWN_CITIES_DISTRICTS:
+            if re.search(r'(?:^|["\'\s:–—])' + re.escape(city) + r'(?:లో|లోని| పరిధిలోని|\s|$|:|,)', first_chunk):
+                return city
+
+    # 4. Fallback to article district
+    dist = data.get('district') or cl.get('district') or data.get('reporter_district') or cl.get('reporter_district')
+    if dist and isinstance(dist, str) and is_valid_loc(dist.strip()):
         return dist.strip()
 
+    # 5. Fallback to state
     state = data.get('state') or cl.get('state')
-    if state and isinstance(state, str) and state.strip() and not re.match(r'^(all)$', state.strip(), re.I):
+    if state and isinstance(state, str) and is_valid_loc(state.strip()):
         return state.strip()
 
     return 'ఆంధ్రప్రదేశ్'
