@@ -323,7 +323,25 @@ def verify_payment(request):
             except Exception as e_pay:
                 print(f"Non-critical payments insert notice: {e_pay}")
 
-        # 4. Activate reporter_applications
+        # 4. If manual UPI submission without payment gateway signature, record as pending verification
+        if is_upi:
+            cur.execute("""
+                UPDATE public.reporter_applications
+                SET payment_id = %s,
+                    payment_status = 'pending_verification',
+                    id_card_status = 'pending_verification',
+                    updated_at = NOW()
+                WHERE id = %s
+            """, (razorpay_payment_id, app_id))
+            conn.commit()
+            return JsonResponse({
+                "success": False,
+                "verified": False,
+                "status": "pending_verification",
+                "message": "Manual UPI payment submitted for admin verification. ID card will unlock once verified."
+            }, status=202)
+
+        # 5. Activate reporter_applications for confirmed Razorpay gateway payments
         cur.execute("""
             UPDATE public.reporter_applications
             SET status = 'active',
