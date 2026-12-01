@@ -15,12 +15,51 @@ def health_check(request):
     })
 
 def health_msg91(request):
-    return JsonResponse({
+    payload = {
         "configured": bool(settings.MSG91_AUTHKEY),
         "provider": "MSG91",
         "flow_id_configured": bool(settings.MSG91_TEMPLATE_ID),
-        "sender_configured": bool(settings.MSG91_SENDER_ID)
-    })
+        "sender_configured": bool(settings.MSG91_SENDER_ID),
+        "sender": getattr(settings, "MSG91_SENDER_ID", ""),
+        "template_id": getattr(settings, "MSG91_TEMPLATE_ID", ""),
+        "otp_variable": getattr(settings, "MSG91_OTP_VARIABLE", ""),
+    }
+    if request.GET.get("logs") == "1" and settings.MSG91_AUTHKEY:
+        import httpx
+        from datetime import datetime, timedelta
+        req_id = (request.GET.get("request_id") or "").strip()
+        if not req_id:
+            try:
+                from otp.models import OTPVerification
+                latest = OTPVerification.objects.order_by("-created_at").first()
+                req_id = latest.request_id if latest and latest.request_id else ""
+            except Exception:
+                pass
+        end_d = datetime.utcnow().strftime("%Y-%m-%d")
+        start_d = (datetime.utcnow() - timedelta(days=2)).strftime("%Y-%m-%d")
+        payload["checked_request_id"] = req_id
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.post(
+                    "https://control.msg91.com/api/v5/report/logs/p/sms",
+                    params={"startDate": start_d, "endDate": end_d, **({"requestId": req_id} if req_id else {"limit": 5})},
+                    headers={"accept": "application/json", "authkey": settings.MSG91_AUTHKEY},
+                )
+                try:
+                    rdata = r.json()
+                except Exception:
+                    rdata = {"text": r.text[:400]}
+                # Mask phone numbers if present
+                if isinstance(rdata, dict) and isinstance(rdata.get("data"), list):
+                    for item in rdata["data"]:
+                        if isinstance(item, dict) and item.get("telNum"):
+                            t = str(item["telNum"])
+                            item["telNum"] = t[:4] + "****" + t[-2:] if len(t) > 6 else "****"
+                payload["msg91_report_status"] = r.status_code
+                payload["msg91_report"] = rdata
+        except Exception as e:
+            payload["msg91_report_error"] = str(e)
+    return JsonResponse(payload)
 
 import base64
 import json
