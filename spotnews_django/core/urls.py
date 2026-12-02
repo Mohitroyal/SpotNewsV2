@@ -6,7 +6,7 @@ from .views import (
     send_notification_view, device_tokens_stats_view, story_share_view,
     send_approval_sms_view, process_notification_events_view
 )
-from .admin_extras import admin_generations, admin_user_role, admin_user_plan, admin_user_ban, admin_user_delete, admin_logos, admin_id_payments, admin_verify_upi_payment
+from .admin_extras import admin_generations, admin_user_role, admin_user_plan, admin_user_ban, admin_user_delete, admin_logos, admin_id_payments, admin_verify_upi_payment, admin_unlock_id_card
 
 from .daily_newspaper_views import (
     get_eligible_clippings,
@@ -56,6 +56,10 @@ urlpatterns = [
     path('v1/admin/id-payments/', admin_id_payments),
     path('v1/admin/id-payments/verify-upi', admin_verify_upi_payment, name='admin_verify_upi_payment'),
     path('v1/admin/id-payments/verify-upi/', admin_verify_upi_payment),
+    path('v1/admin/users/<str:user_id>/unlock-id-card', admin_unlock_id_card, name='admin_unlock_id_card'),
+    path('v1/admin/users/<str:user_id>/unlock-id-card/', admin_unlock_id_card),
+    path('v1/admin/users/<str:user_id>/id-card', admin_unlock_id_card, name='admin_user_id_card'),
+    path('v1/admin/users/<str:user_id>/id-card/', admin_unlock_id_card),
     path('v1/admin/users/<str:user_id>/role', admin_user_role, name='admin_user_role'),
     path('v1/admin/users/<uuid:user_id>/role', admin_user_role),
     path('v1/admin/users/<uuid:user_id>/plan', admin_user_plan, name='admin_user_plan'),

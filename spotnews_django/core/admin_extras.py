@@ -432,7 +432,7 @@ def admin_id_payments(request):
 
                 amt_inr = float(raw_amt or 0)
                 key = pid_clean or f"app:{app_id or row_id}"
-                is_free = pid_clean.upper() == "FREE_ACTIVATION"
+                is_free = pid_clean.upper().startswith(("FREE_ACTIVATION", "ADMIN_UNLOCK"))
                 is_test = is_test_tx(pid_clean, oid, amt_inr)
                 paid_dt = created_at or app_upd
 
@@ -476,7 +476,7 @@ def admin_id_payments(request):
                 app_id, r_name, r_phone, r_email, r_dist, r_state, rep_id, app_status, p_status, id_status, pid, oid, upd_at, cre_at = r
                 pid_clean = (pid or "").strip()
                 key = pid_clean or f"app:{app_id}"
-                is_free = pid_clean.upper() == "FREE_ACTIVATION"
+                is_free = pid_clean.upper().startswith(("FREE_ACTIVATION", "ADMIN_UNLOCK"))
                 is_test = is_test_tx(pid_clean, oid, 0)
                 paid_dt = upd_at or cre_at
 
@@ -878,15 +878,20 @@ def admin_verify_upi_payment(request):
                 return JsonResponse({"success": True, "status": "rejected"})
 
             if found_app_id:
+                import random
+                from datetime import datetime
+                gen_rep_id = f"SNP-TS-{datetime.now().year}-{random.randint(100000, 999999)}"
                 cursor.execute("""
                     UPDATE public.reporter_applications
                     SET payment_id = %s,
                         payment_status = 'paid',
                         id_card_status = 'paid',
                         status = 'active',
+                        reporter_id = COALESCE(NULLIF(reporter_id, ''), %s),
+                        valid_until = COALESCE(valid_until, NOW() + interval '365 days'),
                         updated_at = NOW()
                     WHERE id::text = %s
-                """, [pay_ref, found_app_id])
+                """, [pay_ref, gen_rep_id, found_app_id])
 
             cursor.execute("""
                 UPDATE public.payments
@@ -931,4 +936,314 @@ def admin_verify_upi_payment(request):
                 "amount_inr": amount_inr,
             })
     except Exception as e:
+        return JsonResponse({"success": False, "error": str(e)}, status=500)
+
+
+@csrf_exempt
+def admin_unlock_id_card(request, user_id):
+    """
+    GET  /api/v1/admin/users/<user_id>/id-card?email=...&phone=...
+    POST /api/v1/admin/users/<user_id>/unlock-id-card
+    Checks or unlocks the Official Press ID Card for a user directly from Admin -> Users -> Edit.
+    Creates a reporter_applications row if none exists yet, sets id_card_status = 'paid',
+    payment_status = 'paid', status = 'active', populates reporter_id & valid_until,
+    and upgrades regular users to role = 'reporter' while preserving admin/superadmin roles.
+    """
+    import random
+    import uuid as uuid_lib
+    from datetime import datetime
+
+    target_user_id = str(user_id or "").strip()
+    if request.method == "GET":
+        email_q = (request.GET.get("email") or "").strip().lower()
+        phone_q = (request.GET.get("phone") or "").strip()
+        digits_10 = "".join(filter(str.isdigit, phone_q))[-10:]
+        try:
+            with connection.cursor() as cursor:
+                if (not email_q or not digits_10) and target_user_id:
+                    cursor.execute("""
+                        SELECT COALESCE(email, ''), COALESCE(phone_number, phone, '')
+                        FROM public.profiles
+                        WHERE id::text = %s
+                        LIMIT 1
+                    """, [target_user_id])
+                    prow = cursor.fetchone()
+                    if prow:
+                        if not email_q and prow[0]:
+                            email_q = prow[0].strip().lower()
+                        if not digits_10 and prow[1]:
+                            digits_10 = "".join(filter(str.isdigit, prow[1]))[-10:]
+
+                cursor.execute("""
+                    SELECT id::text, status, id_card_status, payment_status, payment_id, reporter_id, valid_until
+                    FROM public.reporter_applications
+                    WHERE (%s != '' AND user_id::text = %s)
+                       OR (%s != '' AND id::text = %s)
+                       OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                       OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                    ORDER BY
+                      CASE WHEN LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued') OR LOWER(COALESCE(payment_status, '')) = 'paid' THEN 0 ELSE 1 END,
+                      created_at DESC
+                    LIMIT 1
+                """, [target_user_id, target_user_id, target_user_id, target_user_id, email_q, email_q, digits_10, digits_10])
+                row = cursor.fetchone()
+                if not row:
+                    return JsonResponse({
+                        "success": True,
+                        "unlocked": False,
+                        "id_card_status": "none",
+                        "payment_status": "unpaid",
+                        "reporter_id": None,
+                        "application_id": None,
+                    })
+                id_card_st = (row[2] or "").strip().lower()
+                pay_st = (row[3] or "").strip().lower()
+                pay_id = (row[4] or "").strip()
+                unlocked = (
+                    id_card_st in ("paid", "issued")
+                    or (
+                        pay_st == "paid"
+                        and pay_id
+                        and pay_id.upper() != "FREE_ACTIVATION"
+                        and not pay_id.startswith("UPI-PAY_")
+                    )
+                )
+                return JsonResponse({
+                    "success": True,
+                    "unlocked": unlocked,
+                    "id_card_status": row[2] or ("paid" if unlocked else "none"),
+                    "payment_status": row[3] or "unpaid",
+                    "payment_id": row[4] or None,
+                    "reporter_id": row[5] or None,
+                    "application_id": row[0],
+                    "valid_until": row[6].isoformat() if row[6] else None,
+                })
+        except Exception as e:
+            return JsonResponse({"success": False, "error": str(e)}, status=500)
+
+    if request.method not in ("POST", "PUT"):
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+    except Exception:
+        data = {}
+
+    email_in = (data.get("email") or "").strip().lower()
+    phone_in = (data.get("phone_number") or data.get("phone") or "").strip()
+    name_in = (data.get("full_name") or data.get("name") or "").strip()
+    district_in = (data.get("district") or "").strip()
+    state_in = (data.get("state") or "").strip()
+    utr_in = (data.get("utr_number") or "").strip()
+    try:
+        amount_inr = float(data.get("amount_inr") or 0)
+    except Exception:
+        amount_inr = 0.0
+
+    digits_10 = "".join(filter(str.isdigit, phone_in))[-10:]
+
+    valid_uid = None
+    try:
+        valid_uid = str(uuid_lib.UUID(target_user_id))
+    except Exception:
+        valid_uid = None
+
+    try:
+        with connection.cursor() as cursor:
+            # 1. Resolve profile details from public.profiles
+            cursor.execute("""
+                SELECT id::text, full_name, email, COALESCE(phone_number, phone, ''), COALESCE(district, ''), COALESCE(state, ''), COALESCE(role, 'user'), COALESCE(plan, 'free')
+                FROM public.profiles
+                WHERE (%s != '' AND id::text = %s)
+                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                   OR (%s != '' AND (RIGHT(REGEXP_REPLACE(COALESCE(phone_number, phone, ''), '\\D', '', 'g'), 10) = %s OR email LIKE %s))
+                LIMIT 1
+            """, [target_user_id, target_user_id, email_in, email_in, digits_10, digits_10, f"%{digits_10}%"])
+            prow = cursor.fetchone()
+
+            if prow:
+                if not valid_uid:
+                    try:
+                        valid_uid = str(uuid_lib.UUID(prow[0]))
+                    except Exception:
+                        pass
+                resolved_name = name_in or (prow[1] or "").strip()
+                resolved_email = email_in or (prow[2] or "").strip().lower()
+                resolved_phone = phone_in or (prow[3] or "").strip()
+                resolved_district = district_in or (prow[4] or "").strip()
+                resolved_state = state_in or (prow[5] or "").strip()
+                current_role = (prow[6] or "user").strip().lower()
+            else:
+                resolved_name = name_in
+                resolved_email = email_in
+                resolved_phone = phone_in
+                resolved_district = district_in
+                resolved_state = state_in
+                current_role = "user"
+
+            if not digits_10 and resolved_phone:
+                digits_10 = "".join(filter(str.isdigit, resolved_phone))[-10:]
+            if not resolved_name:
+                resolved_name = f"User {digits_10[-4:]}" if digits_10 else "Reporter"
+            if not resolved_email and digits_10:
+                resolved_email = f"{digits_10}@phone.user"
+
+            # 2. Look up existing reporter_applications row
+            uid_match = valid_uid or target_user_id
+            cursor.execute("""
+                SELECT id::text, reporter_id, payment_id, id_card_status, valid_until
+                FROM public.reporter_applications
+                WHERE (%s != '' AND user_id::text = %s)
+                   OR (%s != '' AND id::text = %s)
+                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                   OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                ORDER BY
+                  CASE WHEN LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued') OR LOWER(COALESCE(payment_status, '')) = 'paid' THEN 0 ELSE 1 END,
+                  created_at DESC
+                LIMIT 1
+            """, [uid_match, uid_match, target_user_id, target_user_id, resolved_email, resolved_email, digits_10, digits_10])
+            app_row = cursor.fetchone()
+
+            gen_rep_id = f"SNP-TS-{datetime.now().year}-{random.randint(100000, 999999)}"
+            pay_ref = (
+                (utr_in if utr_in.lower().startswith(("upi_utr_", "utr_")) else f"upi_utr_{utr_in}")
+                if utr_in
+                else "ADMIN_UNLOCK"
+            )
+
+            if app_row:
+                app_id = app_row[0]
+                existing_rep_id = (app_row[1] or "").strip()
+                existing_pay_id = (app_row[2] or "").strip()
+                final_rep_id = existing_rep_id or gen_rep_id
+                if utr_in:
+                    final_pay_id = pay_ref
+                elif existing_pay_id and existing_pay_id.upper() != "FREE_ACTIVATION" and not existing_pay_id.startswith("UPI-PAY_"):
+                    final_pay_id = existing_pay_id
+                else:
+                    final_pay_id = pay_ref
+
+                cursor.execute("""
+                    UPDATE public.reporter_applications
+                    SET user_id = COALESCE(user_id, %s::uuid),
+                        name = COALESCE(NULLIF(name, ''), %s),
+                        phone = COALESCE(NULLIF(phone, ''), %s),
+                        email = COALESCE(NULLIF(email, ''), %s),
+                        district = COALESCE(NULLIF(%s, ''), NULLIF(district, ''), 'Hyderabad'),
+                        state = COALESCE(NULLIF(%s, ''), NULLIF(state, ''), 'Telangana'),
+                        status = 'active',
+                        id_card_status = 'paid',
+                        payment_status = 'paid',
+                        payment_id = %s,
+                        reporter_id = %s,
+                        valid_until = COALESCE(valid_until, NOW() + interval '365 days'),
+                        updated_at = NOW()
+                    WHERE id::text = %s
+                    RETURNING valid_until
+                """, [
+                    valid_uid,
+                    resolved_name,
+                    resolved_phone or digits_10,
+                    resolved_email,
+                    resolved_district,
+                    resolved_state,
+                    final_pay_id,
+                    final_rep_id,
+                    app_id,
+                ])
+                vu_row = cursor.fetchone()
+                valid_until_val = vu_row[0] if vu_row else None
+            else:
+                final_rep_id = gen_rep_id
+                final_pay_id = pay_ref
+                cursor.execute("""
+                    INSERT INTO public.reporter_applications (
+                        id, user_id, name, phone, email, district, state, status,
+                        id_card_status, payment_status, payment_id, reporter_id, valid_until,
+                        created_at, updated_at
+                    ) VALUES (
+                        gen_random_uuid(), %s::uuid, %s, %s, %s, %s, %s, 'active',
+                        'paid', 'paid', %s, %s, NOW() + interval '365 days',
+                        NOW(), NOW()
+                    )
+                    RETURNING id::text, valid_until
+                """, [
+                    valid_uid,
+                    resolved_name,
+                    resolved_phone or digits_10,
+                    resolved_email,
+                    resolved_district or "Hyderabad",
+                    resolved_state or "Telangana",
+                    final_pay_id,
+                    final_rep_id,
+                ])
+                ins_row = cursor.fetchone()
+                app_id = ins_row[0]
+                valid_until_val = ins_row[1]
+
+            # 3. Record payment only if admin provided an actual UPI UTR / revenue amount
+            if utr_in and amount_inr > 0:
+                cursor.execute("""
+                    UPDATE public.payments
+                    SET amount = %s,
+                        payment_status = 'captured',
+                        status = 'success',
+                        payment_method = 'upi_qr'
+                    WHERE razorpay_payment_id = %s
+                """, [amount_inr, final_pay_id])
+                if cursor.rowcount == 0:
+                    cursor.execute("""
+                        INSERT INTO public.payments (
+                            id, application_id, amount, currency, payment_status, status, payment_method,
+                            razorpay_payment_id, notes, created_at
+                        ) VALUES (
+                            gen_random_uuid(), %s, %s, 'INR', 'captured', 'success', 'upi_qr',
+                            %s, %s::jsonb, NOW()
+                        )
+                    """, [
+                        app_id,
+                        amount_inr,
+                        final_pay_id,
+                        json.dumps({"name": resolved_name, "phone": resolved_phone, "email": resolved_email, "utr": utr_in, "unlocked_by_admin": True}),
+                    ])
+
+            # 4. Ensure user has reporter privileges (preserving admin/superadmin)
+            new_role = current_role if current_role in ("superadmin", "admin") else "reporter"
+            new_plan = new_role if new_role in ("superadmin", "admin") else "reporter"
+            cursor.execute("""
+                UPDATE public.profiles
+                SET role = CASE WHEN role IN ('superadmin', 'admin') THEN role ELSE 'reporter' END,
+                    plan = CASE WHEN role IN ('superadmin', 'admin') THEN plan ELSE 'reporter' END,
+                    district = COALESCE(NULLIF(%s, ''), district),
+                    phone = COALESCE(NULLIF(%s, ''), phone),
+                    phone_number = COALESCE(NULLIF(%s, ''), phone_number)
+                WHERE (%s != '' AND id::text = %s)
+                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                   OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone_number, phone, ''), '\\D', '', 'g'), 10) = %s)
+            """, [
+                resolved_district,
+                resolved_phone,
+                resolved_phone,
+                valid_uid or target_user_id,
+                valid_uid or target_user_id,
+                resolved_email,
+                resolved_email,
+                digits_10,
+                digits_10,
+            ])
+
+            return JsonResponse({
+                "success": True,
+                "unlocked": True,
+                "id_card_status": "paid",
+                "payment_status": "paid",
+                "payment_id": final_pay_id,
+                "reporter_id": final_rep_id,
+                "application_id": app_id,
+                "role": new_role,
+                "plan": new_plan,
+                "valid_until": valid_until_val.isoformat() if valid_until_val else None,
+            })
+    except Exception as e:
+        print(f"Error in admin_unlock_id_card: {e}")
         return JsonResponse({"success": False, "error": str(e)}, status=500)
