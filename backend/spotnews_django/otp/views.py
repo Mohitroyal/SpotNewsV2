@@ -52,27 +52,41 @@ def _is_registered_reporter_phone(clean_digits: str) -> bool:
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT status FROM public.reporter_applications
-                WHERE phone LIKE %s
+                SELECT status, payment_id FROM public.reporter_applications
+                WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
                 ORDER BY created_at DESC
                 LIMIT 5
                 """,
                 [f"%{clean_digits}"],
             )
             apps = cursor.fetchall()
-            if any(str(r[0] or '').lower().strip() != 'rejected' for r in apps):
+            if any(str(r[0] or '').lower().strip() != 'rejected' or bool(r[1]) for r in apps):
                 return True
 
             cursor.execute(
                 """
-                SELECT role FROM public.profiles
-                WHERE phone LIKE %s OR phone_number LIKE %s OR email LIKE %s
+                SELECT role, plan FROM public.profiles
+                WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
+                   OR regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') LIKE %s
+                   OR email LIKE %s
                 LIMIT 5
                 """,
                 [f"%{clean_digits}", f"%{clean_digits}", f"%{clean_digits}%"],
             )
             profs = cursor.fetchall()
-            if any(str(r[0] or '').lower().strip() in ('reporter', 'editor', 'admin', 'superadmin') for r in profs):
+            if profs:
+                return True
+
+            cursor.execute(
+                """
+                SELECT id FROM public.payments
+                WHERE (status = 'success' OR payment_status = 'captured')
+                  AND notes::text LIKE %s
+                LIMIT 1
+                """,
+                [f"%{clean_digits}%"],
+            )
+            if cursor.fetchone():
                 return True
         return False
     except Exception as e:
@@ -120,8 +134,8 @@ def _resolve_or_create_supabase_user(
                 SELECT id::text, email, full_name, role
                 FROM public.profiles
                 WHERE LOWER(email) = LOWER(%s)
-                   OR phone IN (%s, %s, %s)
-                   OR phone_number IN (%s, %s, %s)
+                   OR regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
+                   OR regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') LIKE %s
                 ORDER BY
                   CASE WHEN LOWER(email) = LOWER(%s) THEN 0 ELSE 1 END,
                   CASE WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin') THEN 0
@@ -131,8 +145,8 @@ def _resolve_or_create_supabase_user(
                 """,
                 [
                     phone_email,
-                    clean_digits, e164_phone, mobile,
-                    clean_digits, e164_phone, mobile,
+                    f"%{clean_digits}",
+                    f"%{clean_digits}",
                     phone_email,
                 ],
             )
@@ -238,6 +252,7 @@ def send_otp_api(request):
         purpose = str(purpose_raw).lower().strip() if purpose_raw is not None else None
 
         if purpose == 'login' and not _is_registered_reporter_phone(clean_digits):
+            print(f"[OTP] Rejected login send-otp: phone ending {clean_digits[-4:]} not registered", flush=True)
             return JsonResponse({
                 "success": False,
                 "code": "NOT_REGISTERED",
@@ -248,7 +263,8 @@ def send_otp_api(request):
             mobile=normalized, 
             created_at__gte=now() - django.utils.timezone.timedelta(minutes=10)
         ).count()
-        if recent_count >= 10:
+        if recent_count >= 15:
+            print(f"[OTP] Rate-limited phone ending {clean_digits[-4:]} ({recent_count} in 10m)", flush=True)
             return JsonResponse({"success": False, "message": "Too many requests. Please wait a few minutes."}, status=429)
 
         otp_val = str(random.randint(100000, 999999))
