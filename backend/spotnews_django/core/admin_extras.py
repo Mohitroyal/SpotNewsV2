@@ -382,7 +382,7 @@ def admin_id_payments(request):
     def is_test_tx(pid, oid, amt):
         pid_l = (pid or "").lower()
         oid_l = (oid or "").lower()
-        if pid_l.startswith("pay_test_") or pid_l == "upi_utr_123456789":
+        if pid_l.startswith("pay_test_") or pid_l in ("upi_utr_123456789", "upi_utr_nzjzjzjznznznznzz"):
             return True
         if oid_l.startswith("order_test_") and not pid_l.startswith("pay_"):
             return True
@@ -764,10 +764,32 @@ def admin_id_payments(request):
 
             monthly_breakdown = sorted(monthly_map.values(), key=lambda x: x["month_key"])
 
+            # Pending manual UPI/UTR verification requests
+            cursor.execute("""
+                SELECT id::text, name, phone, email, district, state, reporter_id, payment_id, updated_at, created_at
+                FROM public.reporter_applications
+                WHERE LOWER(COALESCE(id_card_status, '')) = 'pending_verification'
+                ORDER BY COALESCE(updated_at, created_at) DESC
+            """)
+            pending_utr = []
+            for pr in cursor.fetchall():
+                pending_utr.append({
+                    "application_id": pr[0],
+                    "name": (pr[1] or "Reporter").strip(),
+                    "phone": (pr[2] or "").strip(),
+                    "email": (pr[3] or "").strip(),
+                    "district": (pr[4] or "").strip(),
+                    "state": (pr[5] or "").strip(),
+                    "reporter_id": (pr[6] or "").strip(),
+                    "utr_or_payment_id": (pr[7] or "").strip(),
+                    "submitted_at": to_ist_iso(pr[8] or pr[9]),
+                })
+
             return JsonResponse({
                 "success": True,
                 "synced_count": synced_count,
                 "has_razorpay_secret": has_secret,
+                "pending_utr": pending_utr,
                 "summary": {
                     "total_paid_users": total_paid_users,
                     "gateway_paid_count": gateway_paid_count,
@@ -784,4 +806,129 @@ def admin_id_payments(request):
             })
     except Exception as e:
         print(f"Error in admin_id_payments: {e}")
+        return JsonResponse({"success": False, "error": str(e)}, status=500)
+
+
+@csrf_exempt
+def admin_verify_upi_payment(request):
+    """
+    POST /api/v1/admin/id-payments/verify-upi
+    Superadmin verifies & records a direct PhonePe/UPI ₹499 payment (e.g. sent to
+    7668886666), marks it captured in public.payments, and unlocks the reporter's ID card.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+    except Exception:
+        data = {}
+
+    action = (data.get("action") or "approve").strip().lower()
+    app_id_in = (data.get("application_id") or "").strip()
+    phone_in = (data.get("phone") or "").strip()
+    email_in = (data.get("email") or "").strip().lower()
+    name_in = (data.get("name") or "").strip()
+    utr_in = (data.get("utr_number") or "").strip()
+    try:
+        amount_inr = float(data.get("amount_inr") or 499)
+    except Exception:
+        amount_inr = 499.0
+
+    if not utr_in and action == "approve":
+        return JsonResponse({"error": "UTR / Transaction number is required"}, status=400)
+
+    digits_10 = "".join(filter(str.isdigit, phone_in))[-10:]
+    pay_ref = utr_in if utr_in.lower().startswith(("upi_utr_", "utr_")) else f"upi_utr_{utr_in}"
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT id::text, name, phone, email, reporter_id
+                FROM public.reporter_applications
+                WHERE (%s != '' AND id::text = %s)
+                   OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                   OR (%s != '' AND payment_id = %s)
+                ORDER BY created_at DESC
+                LIMIT 1
+            """, [app_id_in, app_id_in, digits_10, digits_10, email_in, email_in, pay_ref, pay_ref])
+            row = cursor.fetchone()
+
+            found_app_id = row[0] if row else (app_id_in or None)
+            found_name = (row[1] if row else name_in) or (f"Reporter {digits_10[-4:]}" if digits_10 else "Reporter")
+            found_phone = (row[2] if row else phone_in) or ""
+            found_email = (row[3] if row else email_in) or ""
+
+            if action == "reject":
+                if found_app_id:
+                    cursor.execute("""
+                        UPDATE public.reporter_applications
+                        SET id_card_status = 'none',
+                            payment_id = NULL,
+                            updated_at = NOW()
+                        WHERE id::text = %s
+                    """, [found_app_id])
+                if pay_ref:
+                    cursor.execute("""
+                        UPDATE public.payments
+                        SET payment_status = 'failed', status = 'failed'
+                        WHERE razorpay_payment_id = %s
+                    """, [pay_ref])
+                return JsonResponse({"success": True, "status": "rejected"})
+
+            if found_app_id:
+                cursor.execute("""
+                    UPDATE public.reporter_applications
+                    SET payment_id = %s,
+                        payment_status = 'paid',
+                        id_card_status = 'paid',
+                        status = 'active',
+                        updated_at = NOW()
+                    WHERE id::text = %s
+                """, [pay_ref, found_app_id])
+
+            cursor.execute("""
+                UPDATE public.payments
+                SET amount = %s,
+                    payment_status = 'captured',
+                    status = 'success',
+                    payment_method = 'upi_qr'
+                WHERE razorpay_payment_id = %s
+            """, [amount_inr, pay_ref])
+
+            if cursor.rowcount == 0:
+                cursor.execute("""
+                    INSERT INTO public.payments (
+                        id, application_id, amount, currency, payment_status, status, payment_method,
+                        razorpay_payment_id, notes, created_at
+                    ) VALUES (
+                        gen_random_uuid(), %s, %s, 'INR', 'captured', 'success', 'upi_qr',
+                        %s, %s::jsonb, NOW()
+                    )
+                """, [
+                    found_app_id,
+                    amount_inr,
+                    pay_ref,
+                    json.dumps({"name": found_name, "phone": found_phone, "email": found_email, "utr": utr_in, "verified_by_admin": True}),
+                ])
+
+            if digits_10 or found_email:
+                cursor.execute("""
+                    UPDATE public.profiles
+                    SET role = CASE WHEN role IN ('superadmin', 'admin') THEN role ELSE 'reporter' END,
+                        plan = CASE WHEN role IN ('superadmin', 'admin') THEN plan ELSE 'reporter' END
+                    WHERE (%s != '' AND (RIGHT(REGEXP_REPLACE(COALESCE(phone_number, phone, ''), '\\D', '', 'g'), 10) = %s OR email LIKE %s))
+                       OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                """, [digits_10, digits_10, f"%{digits_10}%", found_email, found_email])
+
+            return JsonResponse({
+                "success": True,
+                "status": "paid",
+                "application_id": found_app_id,
+                "name": found_name,
+                "payment_id": pay_ref,
+                "amount_inr": amount_inr,
+            })
+    except Exception as e:
         return JsonResponse({"success": False, "error": str(e)}, status=500)

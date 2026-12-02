@@ -709,3 +709,81 @@ def razorpay_webhook(request):
                 if conn and connection.vendor != 'postgresql': conn.close()
 
     return JsonResponse({"status": "received"})
+
+
+@csrf_exempt
+def submit_upi_utr(request):
+    """
+    POST /api/v1/reporter/payment/submit-utr
+    Records a reporter's manual PhonePe/UPI UTR submission for Superadmin verification.
+    """
+    if request.method != 'POST':
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except Exception:
+        data = {}
+
+    identifier = (data.get('identifier') or data.get('email') or data.get('phone') or '').strip()
+    ref_no = (data.get('ref_no') or data.get('application_id') or '').strip()
+    utr = (data.get('utr_number') or data.get('utr') or '').strip()
+    try:
+        amount_inr = float(data.get('amount_inr') or 499)
+    except Exception:
+        amount_inr = 499.0
+
+    if not utr:
+        return JsonResponse({"error": "UTR number is required"}, status=400)
+
+    pay_ref = utr if utr.lower().startswith(('upi_utr_', 'utr_')) else f"upi_utr_{utr}"
+    digits_10 = ''.join(filter(str.isdigit, str(identifier)))[-10:]
+
+    conn, cur = get_db_cursor()
+    try:
+        cur.execute("""
+            SELECT id::text, name, email, phone
+            FROM public.reporter_applications
+            WHERE (%s != '' AND id::text = %s)
+               OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+               OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+            ORDER BY created_at DESC
+            LIMIT 1
+        """, (ref_no, ref_no, identifier, identifier, digits_10, digits_10))
+        app_row = cur.fetchone()
+        app_id = app_row[0] if app_row else None
+        app_name = app_row[1] if app_row else (data.get('name') or 'Reporter')
+        app_email = app_row[2] if app_row else (identifier if '@' in identifier else '')
+        app_phone = app_row[3] if app_row else (identifier if digits_10 else '')
+
+        if app_id:
+            cur.execute("""
+                UPDATE public.reporter_applications
+                SET id_card_status = 'pending_verification',
+                    payment_id = %s,
+                    updated_at = NOW()
+                WHERE id::text = %s
+            """, (pay_ref, app_id))
+
+        cur.execute("""
+            INSERT INTO public.payments (
+                id, application_id, amount, currency, payment_status, status, payment_method,
+                razorpay_payment_id, notes, created_at
+            ) VALUES (
+                gen_random_uuid(), %s, %s, 'INR', 'pending_verification', 'pending', 'upi_qr',
+                %s, %s::jsonb, NOW()
+            )
+        """, (
+            app_id,
+            amount_inr,
+            pay_ref,
+            json.dumps({"name": app_name, "email": app_email, "phone": app_phone, "utr": utr}),
+        ))
+        conn.commit()
+        return JsonResponse({"success": True, "status": "pending_verification", "payment_id": pay_ref})
+    except Exception as e:
+        if conn: conn.rollback()
+        return JsonResponse({"error": str(e)}, status=500)
+    finally:
+        if cur: cur.close()
+        if conn and connection.vendor != 'postgresql': conn.close()

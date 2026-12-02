@@ -6,7 +6,7 @@ from .views import (
     send_notification_view, device_tokens_stats_view, story_share_view,
     send_approval_sms_view, process_notification_events_view
 )
-from .admin_extras import admin_generations, admin_user_role, admin_user_plan, admin_user_ban, admin_user_delete, admin_logos, admin_id_payments
+from .admin_extras import admin_generations, admin_user_role, admin_user_plan, admin_user_ban, admin_user_delete, admin_logos, admin_id_payments, admin_verify_upi_payment
 
 from .daily_newspaper_views import (
     get_eligible_clippings,
@@ -22,7 +22,8 @@ from .reporter_payment_views import (
     create_payment_order,
     verify_payment,
     check_payment_status,
-    razorpay_webhook
+    razorpay_webhook,
+    submit_upi_utr
 )
 
 urlpatterns = [
@@ -53,6 +54,8 @@ urlpatterns = [
     path('v1/admin/generations', admin_generations, name='admin_generations'),
     path('v1/admin/id-payments', admin_id_payments, name='admin_id_payments'),
     path('v1/admin/id-payments/', admin_id_payments),
+    path('v1/admin/id-payments/verify-upi', admin_verify_upi_payment, name='admin_verify_upi_payment'),
+    path('v1/admin/id-payments/verify-upi/', admin_verify_upi_payment),
     path('v1/admin/users/<str:user_id>/role', admin_user_role, name='admin_user_role'),
     path('v1/admin/users/<uuid:user_id>/role', admin_user_role),
     path('v1/admin/users/<uuid:user_id>/plan', admin_user_plan, name='admin_user_plan'),
@@ -70,6 +73,8 @@ urlpatterns = [
     path('v1/reporter/payment/status/', check_payment_status),
     path('v1/reporter/payment/webhook', razorpay_webhook, name='razorpay_webhook'),
     path('v1/reporter/payment/webhook/', razorpay_webhook),
+    path('v1/reporter/payment/submit-utr', submit_upi_utr, name='submit_upi_utr'),
+    path('v1/reporter/payment/submit-utr/', submit_upi_utr),
     path('v1/reporter/send-approval-sms', send_approval_sms_view, name='send_approval_sms'),
     path('v1/reporter/send-approval-sms/', send_approval_sms_view),
 
