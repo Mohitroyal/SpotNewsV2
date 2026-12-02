@@ -216,13 +216,13 @@ def admin_user_role(request, user_id):
                         WHERE id::text = %s OR (LOWER(COALESCE(email, '')) = LOWER(%s) AND %s != '')
                     """, [role, target_plan, cleaned_district, phone_number, phone_number, target_user_id, target_email or '', target_email or ''])
 
-                # 4. If role is reporter, activate pending/rejected reporter_applications cleanly
+                # 4. If role is reporter, mark reporter_applications active immediately so login never stalls on onboarding screen
                 if role == 'reporter':
                     try:
                         digits_10 = ''.join(filter(str.isdigit, str(phone_number or '')))[-10:]
                         cursor.execute("""
                             UPDATE reporter_applications 
-                            SET status = CASE WHEN status = 'active' THEN 'active' ELSE 'approved' END,
+                            SET status = 'active',
                                 district = COALESCE(NULLIF(%s, ''), district),
                                 updated_at = NOW()
                             WHERE user_id::text = %s
