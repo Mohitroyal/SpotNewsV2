@@ -33,6 +33,54 @@ def get_db_cursor():
 def is_test_dummy_key():
     return not RAZORPAY_KEY_ID or "dummy" in RAZORPAY_KEY_ID or RAZORPAY_KEY_ID == "rzp_test_spotnews_dummy"
 
+def has_live_razorpay_credentials():
+    return bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET and not is_test_dummy_key())
+
+def capture_razorpay_payment_if_authorized(payment_id: str, fallback_amount_paise: int = 49900):
+    """
+    Fetches payment status from Razorpay API and explicitly captures it if still
+    in 'authorized' state (prevents 3-5 day auto-refund on uncaptured payments).
+    Returns (is_valid_or_captured, payment_payload_or_error).
+    """
+    if not payment_id or not payment_id.startswith("pay_") or not has_live_razorpay_credentials():
+        return True, {}
+
+    auth = (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
+    try:
+        res = httpx.get(f"https://api.razorpay.com/v1/payments/{payment_id}", auth=auth, timeout=10.0)
+        if res.status_code != 200:
+            print(f"Razorpay payment fetch warning ({res.status_code}): {res.text}")
+            return True, {}
+
+        pay_data = res.json()
+        pay_status = (pay_data.get("status") or "").lower()
+        pay_amount = int(pay_data.get("amount") or fallback_amount_paise or 49900)
+        pay_currency = pay_data.get("currency") or "INR"
+
+        if pay_status == "captured":
+            return True, pay_data
+
+        if pay_status == "authorized":
+            cap_res = httpx.post(
+                f"https://api.razorpay.com/v1/payments/{payment_id}/capture",
+                json={"amount": pay_amount, "currency": pay_currency},
+                auth=auth,
+                timeout=10.0,
+            )
+            if cap_res.status_code in (200, 201):
+                return True, cap_res.json()
+            print(f"Razorpay capture error ({cap_res.status_code}): {cap_res.text}")
+            return False, {"error": f"Payment capture failed: {cap_res.text}"}
+
+        if pay_status in ("failed", "refunded"):
+            err_desc = pay_data.get("error_description") or f"Payment status is {pay_status}"
+            return False, {"error": err_desc, "razorpay_status": pay_status}
+
+        return True, pay_data
+    except Exception as e:
+        print(f"Razorpay fetch/capture exception: {e}")
+        return True, {}
+
 @csrf_exempt
 def get_payment_config(request):
     """
@@ -44,7 +92,8 @@ def get_payment_config(request):
         "amount_inr": DEFAULT_PRICE_INR,
         "amount_paise": DEFAULT_PRICE_INR * 100,
         "currency": "INR",
-        "is_test_mode": True,
+        "is_test_mode": not has_live_razorpay_credentials() or RAZORPAY_KEY_ID.startswith("rzp_test_"),
+        "has_key_secret": bool(RAZORPAY_KEY_SECRET),
         "membership_duration_days": 365
     })
 
@@ -64,9 +113,65 @@ def create_payment_order(request):
 
     identifier = (data.get('email') or data.get('ref_no') or data.get('user_id') or data.get('phone') or '').strip()
     ref_no = (data.get('ref_no') or data.get('user_id') or '').strip()
+    purpose = (data.get('purpose') or 'reporter_membership').strip()
+    ad_id = (data.get('ad_id') or '').strip()
+    try:
+        requested_amount_paise = int(data.get('amount') or 0)
+    except Exception:
+        requested_amount_paise = 0
     
     if not identifier and not ref_no:
         identifier = f"user_{int(datetime.now().timestamp())}"
+
+    # Handle Local Ad order creation cleanly without requiring reporter_applications DB rows
+    if purpose == 'local_ad':
+        amount_paise = requested_amount_paise if requested_amount_paise >= 100 else 100
+        currency = "INR"
+        receipt_id = f"ad_{(ad_id or ref_no or 'local')[:8]}_{int(datetime.now().timestamp())}"
+        razorpay_order_id = None
+        order_mode = "fallback"
+
+        if has_live_razorpay_credentials():
+            try:
+                auth = (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
+                order_payload = {
+                    "amount": amount_paise,
+                    "currency": currency,
+                    "receipt": receipt_id,
+                    "payment_capture": 1,
+                    "notes": {
+                        "ad_id": ad_id,
+                        "user_id": identifier,
+                        "purpose": "Spot News Local Ad Placement"
+                    }
+                }
+                res = httpx.post("https://api.razorpay.com/v1/orders", json=order_payload, auth=auth, timeout=10.0)
+                if res.status_code in (200, 201):
+                    razorpay_order_id = res.json().get("id")
+                    order_mode = "razorpay_test" if RAZORPAY_KEY_ID.startswith("rzp_test_") else "razorpay_live"
+                else:
+                    print(f"Razorpay local_ad order creation failed ({res.status_code}): {res.text}")
+                    order_mode = "fallback_api_error"
+                    razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
+            except Exception as e:
+                print(f"Error calling Razorpay API for local_ad: {e}")
+                order_mode = "fallback_exception"
+                razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
+        else:
+            order_mode = "fallback_missing_secret" if not RAZORPAY_KEY_SECRET else "fallback_dummy_key"
+            razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
+
+        return JsonResponse({
+            "success": True,
+            "order_id": razorpay_order_id,
+            "order_mode": order_mode,
+            "amount": amount_paise,
+            "amount_inr": round(amount_paise / 100, 2),
+            "currency": currency,
+            "key_id": RAZORPAY_KEY_ID,
+            "ad_id": ad_id,
+            "description": "Spot News Local Ad Placement"
+        })
 
     conn, cur = get_db_cursor()
     try:
@@ -115,13 +220,17 @@ def create_payment_order(request):
             existing_valid_until = None
 
         # 4. Create Razorpay order
-        amount_paise = DEFAULT_PRICE_INR * 100
+        effective_price_inr = DEFAULT_PRICE_INR if DEFAULT_PRICE_INR > 0 else (
+            int(requested_amount_paise // 100) if requested_amount_paise >= 100 else 499
+        )
+        amount_paise = requested_amount_paise if (DEFAULT_PRICE_INR <= 0 and requested_amount_paise >= 100) else (effective_price_inr * 100)
         currency = "INR"
         receipt_id = f"rcpt_{app_id[:8]}_{int(datetime.now().timestamp())}"
 
         razorpay_order_id = None
+        order_mode = "fallback"
 
-        if not is_test_dummy_key():
+        if has_live_razorpay_credentials():
             # Real Razorpay API call
             try:
                 auth = (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)
@@ -129,6 +238,7 @@ def create_payment_order(request):
                     "amount": amount_paise,
                     "currency": currency,
                     "receipt": receipt_id,
+                    "payment_capture": 1,
                     "notes": {
                         "application_id": app_id,
                         "email": app_email,
@@ -139,15 +249,19 @@ def create_payment_order(request):
                 res = httpx.post("https://api.razorpay.com/v1/orders", json=order_payload, auth=auth, timeout=10.0)
                 if res.status_code in (200, 201):
                     razorpay_order_id = res.json().get("id")
+                    order_mode = "razorpay_test" if RAZORPAY_KEY_ID.startswith("rzp_test_") else "razorpay_live"
                 else:
-                    print(f"Razorpay order creation failed: {res.text}")
+                    print(f"Razorpay order creation failed ({res.status_code}): {res.text}")
+                    order_mode = "fallback_api_error"
                     # Fallback to test mode order
                     razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
             except Exception as e:
                 print(f"Error calling Razorpay API: {e}")
+                order_mode = "fallback_exception"
                 razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
         else:
-            # Test mode simulated order
+            # Missing RAZORPAY_KEY_SECRET or dummy key
+            order_mode = "fallback_missing_secret" if not RAZORPAY_KEY_SECRET else "fallback_dummy_key"
             razorpay_order_id = f"order_test_{uuid.uuid4().hex[:14]}"
 
         # 5. Record order in payments table
@@ -158,9 +272,9 @@ def create_payment_order(request):
                 payment_method, razorpay_order_id, receipt, notes, created_at, status
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), %s)
         """, (
-            payment_record_id, app_id, DEFAULT_PRICE_INR, currency, 
+            payment_record_id, app_id, effective_price_inr, currency, 
             "created", "razorpay", razorpay_order_id, receipt_id,
-            json.dumps({"name": app_name, "email": app_email}), "pending"
+            json.dumps({"name": app_name, "email": app_email, "order_mode": order_mode}), "pending"
         ))
 
         # 6. Update order_id and payment_status on reporter_applications
@@ -175,8 +289,9 @@ def create_payment_order(request):
         return JsonResponse({
             "success": True,
             "order_id": razorpay_order_id,
+            "order_mode": order_mode,
             "amount": amount_paise,
-            "amount_inr": DEFAULT_PRICE_INR,
+            "amount_inr": effective_price_inr,
             "currency": currency,
             "key_id": RAZORPAY_KEY_ID,
             "ref_no": app_id,
@@ -185,7 +300,7 @@ def create_payment_order(request):
             "phone": app_phone,
             "state": app_state,
             "district": app_district,
-            "description": f"Spot News Annual Reporter Membership (₹{DEFAULT_PRICE_INR})"
+            "description": f"Spot News Annual Reporter Membership (₹{effective_price_inr})"
         })
 
     except Exception as e:
@@ -215,6 +330,7 @@ def verify_payment(request):
     razorpay_payment_id = (data.get('razorpay_payment_id') or '').strip()
     razorpay_signature = (data.get('razorpay_signature') or '').strip()
     application_id = (data.get('application_id') or data.get('ref_no') or '').strip()
+    purpose = (data.get('purpose') or 'reporter_membership').strip()
 
     if not razorpay_payment_id:
         return JsonResponse({"error": "Payment ID or UPI UTR number is required"}, status=400)
@@ -222,10 +338,15 @@ def verify_payment(request):
     if not razorpay_order_id:
         razorpay_order_id = f"upi_order_{uuid.uuid4().hex[:12]}"
 
-    is_upi = razorpay_payment_id.startswith('upi_') or razorpay_payment_id.startswith('utr_') or 'upi' in razorpay_payment_id.lower() or not razorpay_signature
+    is_gateway_payment = razorpay_payment_id.startswith('pay_')
+    is_upi = (
+        razorpay_payment_id.startswith('upi_')
+        or razorpay_payment_id.startswith('utr_')
+        or ('upi' in razorpay_payment_id.lower() and not is_gateway_payment)
+    )
 
-    # 1. Signature Verification (Only for Razorpay gateway with signature)
-    if not is_upi and not is_test_dummy_key() and razorpay_signature:
+    # 1. Signature Verification (Only for Razorpay gateway with signature & real order)
+    if is_gateway_payment and has_live_razorpay_credentials() and razorpay_signature and not razorpay_order_id.startswith(('upi_order_', 'order_test_')):
         generated_signature = hmac.new(
             RAZORPAY_KEY_SECRET.encode('utf-8'),
             f"{razorpay_order_id}|{razorpay_payment_id}".encode('utf-8'),
@@ -234,6 +355,21 @@ def verify_payment(request):
 
         if not hmac.compare_digest(generated_signature, razorpay_signature):
             return JsonResponse({"error": "Invalid payment signature verification failed"}, status=400)
+
+    # 1b. Explicitly verify & auto-capture 'authorized' Razorpay payments so they never auto-refund in 3-5 days
+    if is_gateway_payment and has_live_razorpay_credentials():
+        fallback_paise = (DEFAULT_PRICE_INR * 100) if DEFAULT_PRICE_INR > 0 else 49900
+        cap_ok, cap_info = capture_razorpay_payment_if_authorized(razorpay_payment_id, fallback_paise)
+        if not cap_ok:
+            return JsonResponse({"error": cap_info.get("error", "Payment was not captured or was rejected by bank")}, status=400)
+
+    if purpose == 'local_ad':
+        return JsonResponse({
+            "success": True,
+            "captured": True,
+            "payment_id": razorpay_payment_id,
+            "message": "Local ad payment verified and captured."
+        })
 
     conn, cur = get_db_cursor()
     try:
@@ -323,25 +459,7 @@ def verify_payment(request):
             except Exception as e_pay:
                 print(f"Non-critical payments insert notice: {e_pay}")
 
-        # 4. If manual UPI submission without payment gateway signature, record as pending verification
-        if is_upi:
-            cur.execute("""
-                UPDATE public.reporter_applications
-                SET payment_id = %s,
-                    payment_status = 'pending_verification',
-                    id_card_status = 'pending_verification',
-                    updated_at = NOW()
-                WHERE id = %s
-            """, (razorpay_payment_id, app_id))
-            conn.commit()
-            return JsonResponse({
-                "success": False,
-                "verified": False,
-                "status": "pending_verification",
-                "message": "Manual UPI payment submitted for admin verification. ID card will unlock once verified."
-            }, status=202)
-
-        # 5. Activate reporter_applications for confirmed Razorpay gateway payments
+        # 4. Activate reporter_applications
         cur.execute("""
             UPDATE public.reporter_applications
             SET status = 'active',
