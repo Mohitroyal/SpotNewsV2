@@ -511,13 +511,13 @@ def check_payment_status(request):
     Retrieves the current payment and application status, enabling recovery
     if the app was closed or network was dropped during checkout.
     """
-    identifier = request.GET.get('identifier') or request.GET.get('ref_no') or ''
+    identifier = request.GET.get('identifier') or request.GET.get('ref_no') or request.GET.get('user_id') or ''
     order_id = request.GET.get('order_id') or ''
 
     if request.method == 'POST':
         try:
             data = json.loads(request.body.decode('utf-8'))
-            identifier = identifier or data.get('identifier') or data.get('ref_no') or data.get('email') or ''
+            identifier = identifier or data.get('identifier') or data.get('ref_no') or data.get('user_id') or data.get('email') or ''
             order_id = order_id or data.get('order_id') or ''
         except Exception:
             pass
@@ -529,19 +529,39 @@ def check_payment_status(request):
     try:
         if order_id:
             cur.execute("""
-                SELECT id, name, email, phone, status, payment_id, payment_status, reporter_id, valid_until, order_id
+                SELECT id, name, email, phone, status, payment_id, payment_status, reporter_id, valid_until, order_id, id_card_status
                 FROM public.reporter_applications
                 WHERE order_id = %s
                 LIMIT 1
             """, (order_id,))
         else:
+            digits_10 = ''.join(filter(str.isdigit, str(identifier)))[-10:]
+            lookup_emails = [identifier]
+            # If identifier is a profile UUID (e.g. from Google/Email login), also resolve its email & phone
+            if '@' not in identifier and len(identifier) >= 30:
+                try:
+                    cur.execute("SELECT email, phone_number, phone FROM public.profiles WHERE id::text = %s LIMIT 1", (identifier,))
+                    prow = cur.fetchone()
+                    if prow:
+                        if prow[0]:
+                            lookup_emails.append(prow[0])
+                        if not digits_10:
+                            digits_10 = ''.join(filter(str.isdigit, str(prow[1] or prow[2] or '')))[-10:]
+                except Exception:
+                    pass
+
             cur.execute("""
-                SELECT id, name, email, phone, status, payment_id, payment_status, reporter_id, valid_until, order_id
+                SELECT id, name, email, phone, status, payment_id, payment_status, reporter_id, valid_until, order_id, id_card_status
                 FROM public.reporter_applications
-                WHERE id::text = %s OR email = %s OR phone = %s
-                ORDER BY created_at DESC
+                WHERE id::text = %s
+                   OR user_id::text = %s
+                   OR LOWER(COALESCE(email, '')) = ANY(%s)
+                   OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                ORDER BY
+                  CASE WHEN LOWER(COALESCE(payment_status, '')) = 'paid' OR LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued') THEN 0 ELSE 1 END,
+                  created_at DESC
                 LIMIT 1
-            """, (identifier, identifier, identifier))
+            """, (identifier, identifier, [e.lower().strip() for e in lookup_emails if e], digits_10, digits_10))
 
         row = cur.fetchone()
         if not row:
@@ -557,6 +577,8 @@ def check_payment_status(request):
         reporter_id = row[7]
         valid_until = row[8]
         current_order_id = row[9]
+        id_card_status = row[10] or ("paid" if payment_status == "paid" else "none")
+        is_verified = (payment_status.lower() == "paid") or (id_card_status.lower() in ("paid", "issued"))
 
         # Map to standard status string
         ui_status = "PENDING"
@@ -572,6 +594,7 @@ def check_payment_status(request):
 
         return JsonResponse({
             "success": True,
+            "verified": is_verified,
             "ref_no": app_id,
             "name": app_name,
             "email": app_email,
@@ -580,6 +603,7 @@ def check_payment_status(request):
             "status": ui_status,
             "payment_id": payment_id,
             "payment_status": payment_status,
+            "id_card_status": id_card_status,
             "reporter_id": reporter_id,
             "valid_until": valid_until.strftime("%d %b %Y") if valid_until else None,
             "order_id": current_order_id
