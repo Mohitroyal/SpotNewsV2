@@ -357,11 +357,14 @@ def verify_payment(request):
             return JsonResponse({"error": "Invalid payment signature verification failed"}, status=400)
 
     # 1b. Explicitly verify & auto-capture 'authorized' Razorpay payments so they never auto-refund in 3-5 days
+    captured_amount_inr = float(DEFAULT_PRICE_INR) if DEFAULT_PRICE_INR > 0 else 0.0
     if is_gateway_payment and has_live_razorpay_credentials():
         fallback_paise = (DEFAULT_PRICE_INR * 100) if DEFAULT_PRICE_INR > 0 else 49900
         cap_ok, cap_info = capture_razorpay_payment_if_authorized(razorpay_payment_id, fallback_paise)
         if not cap_ok:
             return JsonResponse({"error": cap_info.get("error", "Payment was not captured or was rejected by bank")}, status=400)
+        if isinstance(cap_info, dict) and cap_info.get("amount"):
+            captured_amount_inr = round(float(cap_info["amount"]) / 100.0, 2)
 
     if purpose == 'local_ad':
         return JsonResponse({
@@ -436,23 +439,24 @@ def verify_payment(request):
             UPDATE public.payments
             SET payment_status = 'captured',
                 status = 'success',
+                amount = CASE WHEN COALESCE(amount, 0) = 0 AND %s > 0 THEN %s ELSE amount END,
                 razorpay_payment_id = %s,
                 razorpay_signature = %s
             WHERE razorpay_order_id = %s OR application_id::text = %s
-        """, (razorpay_payment_id, razorpay_signature, razorpay_order_id, app_id))
+        """, (captured_amount_inr, captured_amount_inr, razorpay_payment_id, razorpay_signature, razorpay_order_id, app_id))
 
         if cur.rowcount == 0:
             try:
                 cur.execute("""
                     INSERT INTO public.payments (
-                        application_id, amount, currency, status, payment_method,
+                        application_id, amount, currency, payment_status, status, payment_method,
                         razorpay_payment_id, razorpay_order_id, razorpay_signature, created_at
                     ) VALUES (
-                        %s, %s, 'INR', 'success', %s,
+                        %s, %s, 'INR', 'captured', 'success', %s,
                         %s, %s, %s, NOW()
                     )
                 """, (
-                    app_id, DEFAULT_PRICE_INR * 100,
+                    app_id, captured_amount_inr,
                     'upi_qr' if is_upi else 'razorpay',
                     razorpay_payment_id, razorpay_order_id, razorpay_signature
                 ))

@@ -6,7 +6,7 @@ from .views import (
     send_notification_view, device_tokens_stats_view, story_share_view,
     send_approval_sms_view, process_notification_events_view
 )
-from .admin_extras import admin_generations, admin_user_role, admin_user_plan, admin_user_ban, admin_user_delete, admin_logos
+from .admin_extras import admin_generations, admin_user_role, admin_user_plan, admin_user_ban, admin_user_delete, admin_logos, admin_id_payments
 
 from .daily_newspaper_views import (
     get_eligible_clippings,
@@ -51,6 +51,8 @@ urlpatterns = [
     path('v1/admin/logos/active', admin_logos, name='admin_logos_active'),
     path('v1/admin/logos/active/', admin_logos),
     path('v1/admin/generations', admin_generations, name='admin_generations'),
+    path('v1/admin/id-payments', admin_id_payments, name='admin_id_payments'),
+    path('v1/admin/id-payments/', admin_id_payments),
     path('v1/admin/users/<str:user_id>/role', admin_user_role, name='admin_user_role'),
     path('v1/admin/users/<uuid:user_id>/role', admin_user_role),
     path('v1/admin/users/<uuid:user_id>/plan', admin_user_plan, name='admin_user_plan'),

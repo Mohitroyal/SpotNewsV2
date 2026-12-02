@@ -347,3 +347,282 @@ def admin_logos(request):
         {"id": "extra_news", "name": "The Extra News", "url": "/static/logos/extra_news.svg", "is_active": True},
     ]
     return JsonResponse(logos, safe=False)
+
+
+@csrf_exempt
+def admin_id_payments(request):
+    """
+    GET /api/v1/admin/id-payments
+    Returns ID-card / reporter membership payment summary, monthly income breakdown
+    for the Superadmin pie chart, and detailed timestamped payer ledger.
+    Optional ?sync_razorpay=1 backfills 0-rupee pay_... records via Razorpay API
+    when RAZORPAY_KEY_SECRET is configured.
+    """
+    import os
+    from datetime import datetime, timedelta, timezone
+    import httpx
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(ist)
+    today_key = now_ist.strftime("%Y-%m-%d")
+    this_month_key = now_ist.strftime("%Y-%m")
+
+    key_id = os.getenv("RAZORPAY_KEY_ID", "rzp_live_TpNZ0nDgvTDXOU").strip()
+    key_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+    has_secret = bool(key_id and key_secret and "dummy" not in key_id)
+    do_sync = request.GET.get("sync_razorpay") in ("1", "true", "yes")
+
+    def to_ist_iso(dt):
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ist).isoformat()
+
+    def is_test_tx(pid, oid, amt):
+        pid_l = (pid or "").lower()
+        oid_l = (oid or "").lower()
+        if pid_l.startswith("pay_test_") or pid_l == "upi_utr_123456789":
+            return True
+        if oid_l.startswith("order_test_") and not pid_l.startswith("pay_"):
+            return True
+        if amt >= 50000 and pid_l.startswith("upi_utr_123"):
+            return True
+        return False
+
+    try:
+        with connection.cursor() as cursor:
+            # 1. Fetch captured / gateway rows from public.payments joined with reporter_applications
+            cursor.execute("""
+                SELECT p.id::text, p.application_id::text, COALESCE(p.amount, 0), COALESCE(p.payment_method, 'razorpay'),
+                       p.razorpay_payment_id, p.razorpay_order_id, p.notes, p.created_at,
+                       ra.name, ra.phone, ra.email, ra.district, ra.state, ra.reporter_id, ra.status, ra.updated_at
+                FROM public.payments p
+                LEFT JOIN public.reporter_applications ra ON ra.id = p.application_id
+                WHERE p.payment_status = 'captured'
+                   OR p.status = 'success'
+                   OR COALESCE(p.razorpay_payment_id, '') LIKE %s
+                ORDER BY p.created_at DESC
+            """, ["pay_%"])
+            pay_rows = cursor.fetchall()
+
+            # 2. Fetch paid rows directly from reporter_applications so nothing paid without a payments row is missed
+            cursor.execute("""
+                SELECT id::text, name, phone, email, district, state, reporter_id, status,
+                       payment_status, id_card_status, payment_id, order_id, updated_at, created_at
+                FROM public.reporter_applications
+                WHERE COALESCE(payment_id, '') != ''
+                   OR LOWER(COALESCE(payment_status, '')) = 'paid'
+                   OR LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued')
+                ORDER BY COALESCE(updated_at, created_at) DESC
+            """)
+            app_rows = cursor.fetchall()
+
+            by_key = {}
+
+            for r in pay_rows:
+                row_id, app_id, raw_amt, method, pid, oid, notes, created_at, r_name, r_phone, r_email, r_dist, r_state, rep_id, app_status, app_upd = r
+                pid_clean = (pid or "").strip()
+                notes_dict = notes if isinstance(notes, dict) else {}
+                if not notes_dict and isinstance(notes, str):
+                    try:
+                        notes_dict = json.loads(notes)
+                    except Exception:
+                        notes_dict = {}
+
+                amt_inr = float(raw_amt or 0)
+                key = pid_clean or f"app:{app_id or row_id}"
+                is_free = pid_clean.upper() == "FREE_ACTIVATION"
+                is_test = is_test_tx(pid_clean, oid, amt_inr)
+                paid_dt = created_at or app_upd
+
+                existing = by_key.get(key)
+                if existing:
+                    if amt_inr > existing["amount_inr"] and not is_test:
+                        existing["amount_inr"] = amt_inr
+                    if not existing["name"] or existing["name"].startswith("User "):
+                        if r_name or notes_dict.get("name"):
+                            existing["name"] = r_name or notes_dict.get("name")
+                    if not existing["phone"] and r_phone:
+                        existing["phone"] = r_phone
+                    if not existing["reporter_id"] and rep_id:
+                        existing["reporter_id"] = rep_id
+                    if paid_dt and (not existing["_dt"] or paid_dt > existing["_dt"]):
+                        existing["_dt"] = paid_dt
+                        existing["paid_at"] = to_ist_iso(paid_dt)
+                    continue
+
+                by_key[key] = {
+                    "id": str(row_id),
+                    "application_id": app_id or "",
+                    "name": (r_name or notes_dict.get("name") or "").strip() or "Reporter",
+                    "phone": (r_phone or "").strip(),
+                    "email": (r_email or notes_dict.get("email") or "").strip(),
+                    "district": (r_dist or "").strip(),
+                    "state": (r_state or "").strip(),
+                    "reporter_id": (rep_id or "").strip(),
+                    "status": (app_status or "active").lower(),
+                    "payment_id": pid_clean,
+                    "order_id": (oid or "").strip(),
+                    "payment_method": "free" if is_free else ("upi_qr" if (method == "upi_qr" or pid_clean.lower().startswith(("upi_", "utr_"))) else "razorpay"),
+                    "amount_inr": round(amt_inr, 2),
+                    "paid_at": to_ist_iso(paid_dt),
+                    "_dt": paid_dt,
+                    "is_free": is_free,
+                    "is_test": is_test,
+                }
+
+            for r in app_rows:
+                app_id, r_name, r_phone, r_email, r_dist, r_state, rep_id, app_status, p_status, id_status, pid, oid, upd_at, cre_at = r
+                pid_clean = (pid or "").strip()
+                key = pid_clean or f"app:{app_id}"
+                is_free = pid_clean.upper() == "FREE_ACTIVATION"
+                is_test = is_test_tx(pid_clean, oid, 0)
+                paid_dt = upd_at or cre_at
+
+                if key in by_key:
+                    item = by_key[key]
+                    if not item["application_id"]:
+                        item["application_id"] = app_id
+                    if r_name and (not item["name"] or item["name"] in ("Reporter", "Reporter Candidate")):
+                        item["name"] = r_name
+                    if r_phone and not item["phone"]:
+                        item["phone"] = r_phone
+                    if r_dist and not item["district"]:
+                        item["district"] = r_dist
+                    if rep_id and not item["reporter_id"]:
+                        item["reporter_id"] = rep_id
+                    continue
+
+                by_key[key] = {
+                    "id": str(app_id),
+                    "application_id": str(app_id),
+                    "name": (r_name or "Reporter").strip(),
+                    "phone": (r_phone or "").strip(),
+                    "email": (r_email or "").strip(),
+                    "district": (r_dist or "").strip(),
+                    "state": (r_state or "").strip(),
+                    "reporter_id": (rep_id or "").strip(),
+                    "status": (app_status or "active").lower(),
+                    "payment_id": pid_clean or "MANUAL_PAID",
+                    "order_id": (oid or "").strip(),
+                    "payment_method": "free" if is_free else ("upi_qr" if pid_clean.lower().startswith(("upi_", "utr_")) else "razorpay"),
+                    "amount_inr": 0.0,
+                    "paid_at": to_ist_iso(paid_dt),
+                    "_dt": paid_dt,
+                    "is_free": is_free,
+                    "is_test": is_test,
+                }
+
+            # 3. Optional Razorpay API sync to backfill exact ₹ amounts for live pay_... rows logged with ₹0
+            synced_count = 0
+            if do_sync and has_secret:
+                auth = (key_id, key_secret)
+                for item in by_key.values():
+                    if synced_count >= 40:
+                        break
+                    pid_val = item["payment_id"]
+                    if pid_val.startswith("pay_") and not item["is_test"] and item["amount_inr"] <= 0:
+                        try:
+                            resp = httpx.get(f"https://api.razorpay.com/v1/payments/{pid_val}", auth=auth, timeout=6.0)
+                            if resp.status_code == 200:
+                                rp = resp.json()
+                                rp_status = (rp.get("status") or "").lower()
+                                if rp_status in ("captured", "authorized"):
+                                    real_amt = round(float(rp.get("amount") or 0) / 100.0, 2)
+                                    if real_amt > 0:
+                                        item["amount_inr"] = real_amt
+                                        synced_count += 1
+                                        try:
+                                            cursor.execute(
+                                                "UPDATE public.payments SET amount = %s WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
+                                                [real_amt, pid_val],
+                                            )
+                                        except Exception:
+                                            pass
+                        except Exception:
+                            pass
+
+            records = list(by_key.values())
+            records.sort(key=lambda x: x["_dt"].timestamp() if x["_dt"] else 0, reverse=True)
+
+            total_paid_users = 0
+            gateway_paid_count = 0
+            upi_paid_count = 0
+            free_activation_count = 0
+            total_revenue_inr = 0.0
+            this_month_revenue_inr = 0.0
+            this_month_paid_count = 0
+            today_revenue_inr = 0.0
+            today_paid_count = 0
+            monthly_map = {}
+
+            for item in records:
+                dt = item.pop("_dt", None)
+                dt_ist = dt.astimezone(ist) if (dt and dt.tzinfo) else (dt.replace(tzinfo=timezone.utc).astimezone(ist) if dt else None)
+                m_key = dt_ist.strftime("%Y-%m") if dt_ist else "unknown"
+                m_label = dt_ist.strftime("%b %Y") if dt_ist else "Unknown"
+                d_key = dt_ist.strftime("%Y-%m-%d") if dt_ist else ""
+
+                if item["is_test"]:
+                    continue
+
+                if item["is_free"]:
+                    free_activation_count += 1
+                    continue
+
+                total_paid_users += 1
+                if item["payment_method"] == "upi_qr":
+                    upi_paid_count += 1
+                else:
+                    gateway_paid_count += 1
+
+                amt = float(item["amount_inr"] or 0)
+                total_revenue_inr += amt
+
+                if m_key == this_month_key:
+                    this_month_revenue_inr += amt
+                    this_month_paid_count += 1
+                if d_key == today_key:
+                    today_revenue_inr += amt
+                    today_paid_count += 1
+
+                if m_key not in monthly_map:
+                    monthly_map[m_key] = {
+                        "month_key": m_key,
+                        "month_label": m_label,
+                        "revenue_inr": 0.0,
+                        "paid_count": 0,
+                        "gateway_count": 0,
+                        "upi_count": 0,
+                    }
+                monthly_map[m_key]["revenue_inr"] = round(monthly_map[m_key]["revenue_inr"] + amt, 2)
+                monthly_map[m_key]["paid_count"] += 1
+                if item["payment_method"] == "upi_qr":
+                    monthly_map[m_key]["upi_count"] += 1
+                else:
+                    monthly_map[m_key]["gateway_count"] += 1
+
+            monthly_breakdown = sorted(monthly_map.values(), key=lambda x: x["month_key"])
+
+            return JsonResponse({
+                "success": True,
+                "synced_count": synced_count,
+                "has_razorpay_secret": has_secret,
+                "summary": {
+                    "total_paid_users": total_paid_users,
+                    "gateway_paid_count": gateway_paid_count,
+                    "upi_paid_count": upi_paid_count,
+                    "free_activation_count": free_activation_count,
+                    "total_revenue_inr": round(total_revenue_inr, 2),
+                    "this_month_revenue_inr": round(this_month_revenue_inr, 2),
+                    "this_month_paid_count": this_month_paid_count,
+                    "today_revenue_inr": round(today_revenue_inr, 2),
+                    "today_paid_count": today_paid_count,
+                },
+                "monthly_breakdown": monthly_breakdown,
+                "payments": records,
+            })
+    except Exception as e:
+        print(f"Error in admin_id_payments: {e}")
+        return JsonResponse({"success": False, "error": str(e)}, status=500)
