@@ -514,34 +514,193 @@ def admin_id_payments(request):
                     "is_test": is_test,
                 }
 
-            # 3. Optional Razorpay API sync to backfill exact ₹ amounts for live pay_... rows logged with ₹0
+            # 3. Reconcile directly with Razorpay API (/v1/payments?count=100) so:
+            #    - any ₹0-logged gateway rows get their exact ₹ amount
+            #    - any captured/authorized Razorpay payment whose app callback dropped (e.g. PhonePe app switch)
+            #      is auto-discovered, captured, unlocked in DB, and included in Superadmin stats!
             synced_count = 0
-            if do_sync and has_secret:
+            if has_secret:
                 auth = (key_id, key_secret)
-                for item in by_key.values():
-                    if synced_count >= 40:
-                        break
-                    pid_val = item["payment_id"]
-                    if pid_val.startswith("pay_") and not item["is_test"] and item["amount_inr"] <= 0:
+                try:
+                    list_resp = httpx.get("https://api.razorpay.com/v1/payments?count=100", auth=auth, timeout=6.0)
+                    rp_items = list_resp.json().get("items", []) if list_resp.status_code == 200 else []
+                except Exception:
+                    rp_items = []
+
+                for rp in rp_items:
+                    pid_val = (rp.get("id") or "").strip()
+                    if not pid_val or not pid_val.startswith("pay_"):
+                        continue
+                    rp_status = (rp.get("status") or "").lower()
+                    if rp_status == "authorized":
                         try:
-                            resp = httpx.get(f"https://api.razorpay.com/v1/payments/{pid_val}", auth=auth, timeout=6.0)
-                            if resp.status_code == 200:
-                                rp = resp.json()
-                                rp_status = (rp.get("status") or "").lower()
-                                if rp_status in ("captured", "authorized"):
-                                    real_amt = round(float(rp.get("amount") or 0) / 100.0, 2)
-                                    if real_amt > 0:
-                                        item["amount_inr"] = real_amt
-                                        synced_count += 1
-                                        try:
+                            cap_r = httpx.post(
+                                f"https://api.razorpay.com/v1/payments/{pid_val}/capture",
+                                json={"amount": rp.get("amount"), "currency": rp.get("currency") or "INR"},
+                                auth=auth,
+                                timeout=6.0,
+                            )
+                            if cap_r.status_code in (200, 201):
+                                rp = cap_r.json()
+                                rp_status = "captured"
+                        except Exception:
+                            pass
+                    if rp_status != "captured":
+                        continue
+
+                    real_amt = round(float(rp.get("amount") or 0) / 100.0, 2)
+                    rp_created_ts = rp.get("created_at")
+                    rp_dt = datetime.fromtimestamp(rp_created_ts, tz=timezone.utc) if rp_created_ts else now_ist
+                    rp_contact = (rp.get("contact") or "").strip()
+                    rp_email = (rp.get("email") or "").strip()
+                    rp_method = (rp.get("method") or "razorpay").strip()
+                    rp_oid = (rp.get("order_id") or "").strip()
+                    digits_10 = "".join(filter(str.isdigit, rp_contact or rp_email))[-10:]
+
+                    if pid_val in by_key:
+                        item = by_key[pid_val]
+                        if real_amt > 0 and item["amount_inr"] <= 0:
+                            item["amount_inr"] = real_amt
+                            synced_count += 1
+                            try:
+                                cursor.execute(
+                                    "UPDATE public.payments SET amount = %s WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
+                                    [real_amt, pid_val],
+                                )
+                            except Exception:
+                                pass
+                        if rp_contact and not item["phone"]:
+                            item["phone"] = rp_contact
+                        continue
+
+                    # Missing from DB — match reporter_applications / profiles by phone or email
+                    matched_app_id = None
+                    matched_name = ""
+                    matched_phone = rp_contact
+                    matched_email = rp_email
+                    matched_dist = ""
+                    matched_state = ""
+                    matched_rep_id = ""
+                    try:
+                        if digits_10 or rp_email:
+                            cursor.execute("""
+                                SELECT id::text, name, phone, email, district, state, reporter_id
+                                FROM public.reporter_applications
+                                WHERE (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                                ORDER BY created_at DESC
+                                LIMIT 1
+                            """, [digits_10, digits_10, rp_email, rp_email])
+                            arow = cursor.fetchone()
+                            if arow:
+                                matched_app_id, matched_name, m_ph, m_em, matched_dist, matched_state, matched_rep_id = arow
+                                matched_phone = m_ph or rp_contact
+                                matched_email = m_em or rp_email
+                    except Exception:
+                        pass
+
+                    if not matched_name and (digits_10 or rp_email):
+                        try:
+                            cursor.execute("""
+                                SELECT full_name, email, phone_number, district, state
+                                FROM public.profiles
+                                WHERE (%s != '' AND (RIGHT(REGEXP_REPLACE(COALESCE(phone_number, phone, ''), '\\D', '', 'g'), 10) = %s OR email LIKE %s))
+                                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                                LIMIT 1
+                            """, [digits_10, digits_10, f"%{digits_10}%", rp_email, rp_email])
+                            prow = cursor.fetchone()
+                            if prow:
+                                matched_name = matched_name or (prow[0] or "")
+                                matched_email = matched_email or (prow[1] or "")
+                                matched_phone = matched_phone or (prow[2] or "")
+                                matched_dist = matched_dist or (prow[3] or "")
+                                matched_state = matched_state or (prow[4] or "")
+                        except Exception:
+                            pass
+
+                    # Persist missing captured payment into public.payments and unlock app if ID amount paid
+                    try:
+                        cursor.execute("""
+                            INSERT INTO public.payments (
+                                id, application_id, amount, currency, payment_status, status, payment_method,
+                                razorpay_payment_id, razorpay_order_id, notes, created_at
+                            ) VALUES (
+                                gen_random_uuid(), %s, %s, 'INR', 'captured', 'success', %s,
+                                %s, %s, %s::jsonb, %s
+                            )
+                        """, [
+                            matched_app_id,
+                            real_amt,
+                            rp_method or "razorpay",
+                            pid_val,
+                            rp_oid or None,
+                            json.dumps({"name": matched_name, "email": matched_email, "phone": matched_phone, "reconciled": True}),
+                            rp_dt,
+                        ])
+                        if matched_app_id and real_amt >= 400:
+                            cursor.execute("""
+                                UPDATE public.reporter_applications
+                                SET payment_id = COALESCE(NULLIF(payment_id, ''), %s),
+                                    payment_status = 'paid',
+                                    id_card_status = 'paid',
+                                    status = 'active',
+                                    updated_at = COALESCE(updated_at, %s)
+                                WHERE id::text = %s
+                            """, [pid_val, rp_dt, matched_app_id])
+                        if (digits_10 or matched_email) and real_amt >= 400:
+                            cursor.execute("""
+                                UPDATE public.profiles
+                                SET role = CASE WHEN role IN ('superadmin', 'admin') THEN role ELSE 'reporter' END,
+                                    plan = CASE WHEN role IN ('superadmin', 'admin') THEN plan ELSE 'reporter' END
+                                WHERE (%s != '' AND (RIGHT(REGEXP_REPLACE(COALESCE(phone_number, phone, ''), '\\D', '', 'g'), 10) = %s OR email LIKE %s))
+                                   OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                            """, [digits_10, digits_10, f"%{digits_10}%", matched_email, matched_email])
+                        synced_count += 1
+                    except Exception:
+                        pass
+
+                    by_key[pid_val] = {
+                        "id": pid_val,
+                        "application_id": matched_app_id or "",
+                        "name": (matched_name or "").strip() or (f"User {digits_10[-4:]}" if digits_10 else "Reporter"),
+                        "phone": (matched_phone or "").strip(),
+                        "email": (matched_email or "").strip(),
+                        "district": (matched_dist or "").strip(),
+                        "state": (matched_state or "").strip(),
+                        "reporter_id": (matched_rep_id or "").strip(),
+                        "status": "active",
+                        "payment_id": pid_val,
+                        "order_id": rp_oid,
+                        "payment_method": "razorpay",
+                        "amount_inr": real_amt,
+                        "paid_at": to_ist_iso(rp_dt),
+                        "_dt": rp_dt,
+                        "is_free": False,
+                        "is_test": False,
+                    }
+
+                # Fallback single-payment lookup if do_sync=1 for older items beyond top 100
+                if do_sync:
+                    for item in by_key.values():
+                        if synced_count >= 60:
+                            break
+                        pid_val = item["payment_id"]
+                        if pid_val.startswith("pay_") and not item["is_test"] and item["amount_inr"] <= 0:
+                            try:
+                                resp = httpx.get(f"https://api.razorpay.com/v1/payments/{pid_val}", auth=auth, timeout=6.0)
+                                if resp.status_code == 200:
+                                    rp = resp.json()
+                                    if (rp.get("status") or "").lower() in ("captured", "authorized"):
+                                        real_amt = round(float(rp.get("amount") or 0) / 100.0, 2)
+                                        if real_amt > 0:
+                                            item["amount_inr"] = real_amt
+                                            synced_count += 1
                                             cursor.execute(
                                                 "UPDATE public.payments SET amount = %s WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
                                                 [real_amt, pid_val],
                                             )
-                                        except Exception:
-                                            pass
-                        except Exception:
-                            pass
+                            except Exception:
+                                pass
 
             records = list(by_key.values())
             records.sort(key=lambda x: x["_dt"].timestamp() if x["_dt"] else 0, reverse=True)
