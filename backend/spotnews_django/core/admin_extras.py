@@ -101,7 +101,7 @@ def admin_generations(request):
 
 @csrf_exempt
 def admin_user_role(request, user_id):
-    if request.method == 'PUT':
+    if request.method in ('PUT', 'POST'):
         try:
             data = json.loads(request.body)
             role = data.get('role', 'user')
@@ -216,14 +216,20 @@ def admin_user_role(request, user_id):
                         WHERE id::text = %s OR (LOWER(COALESCE(email, '')) = LOWER(%s) AND %s != '')
                     """, [role, target_plan, cleaned_district, phone_number, phone_number, target_user_id, target_email or '', target_email or ''])
 
-                # 4. If role is reporter, activate reporter_applications
+                # 4. If role is reporter, activate pending/rejected reporter_applications cleanly
                 if role == 'reporter':
                     try:
+                        digits_10 = ''.join(filter(str.isdigit, str(phone_number or '')))[-10:]
                         cursor.execute("""
                             UPDATE reporter_applications 
-                            SET status = 'active'
-                            WHERE id::text = %s OR (LOWER(COALESCE(email, '')) = LOWER(%s) AND %s != '')
-                        """, [target_user_id, target_email or '', target_email or ''])
+                            SET status = CASE WHEN status = 'active' THEN 'active' ELSE 'approved' END,
+                                district = COALESCE(NULLIF(%s, ''), district),
+                                updated_at = NOW()
+                            WHERE user_id::text = %s
+                               OR id::text = %s
+                               OR (LOWER(COALESCE(email, '')) = LOWER(%s) AND %s != '')
+                               OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                        """, [cleaned_district or '', target_user_id, target_user_id, target_email or '', target_email or '', digits_10, digits_10])
                     except Exception as re:
                         print("Reporter application activation notice:", re)
 
@@ -262,12 +268,12 @@ def admin_user_role(request, user_id):
 
 @csrf_exempt
 def admin_user_plan(request, user_id):
-    if request.method == 'PUT':
+    if request.method in ('PUT', 'POST'):
         try:
             data = json.loads(request.body)
             plan = data.get('plan', 'free')
-            if plan not in ('free', 'pro', 'enterprise', 'admin', 'superadmin'):
-                return JsonResponse({"detail": f"Invalid plan: {plan}. Must be free, pro, enterprise, admin, or superadmin."}, status=400)
+            if plan not in ('free', 'pro', 'enterprise', 'reporter', 'admin', 'superadmin'):
+                return JsonResponse({"detail": f"Invalid plan: {plan}."}, status=400)
             with connection.cursor() as cursor:
                 cursor.execute("UPDATE profiles SET plan = %s WHERE id = %s", [plan, user_id])
                 try:

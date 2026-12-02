@@ -136,10 +136,12 @@ def _resolve_or_create_supabase_user(
                 WHERE LOWER(email) = LOWER(%s)
                    OR regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
                    OR regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') LIKE %s
+                   OR regexp_replace(COALESCE(email, ''), '\\D', '', 'g') LIKE %s
                 ORDER BY
-                  CASE WHEN LOWER(email) = LOWER(%s) THEN 0 ELSE 1 END,
                   CASE WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin') THEN 0
-                       WHEN LOWER(COALESCE(role, '')) = 'reporter' THEN 1 ELSE 2 END,
+                       WHEN LOWER(COALESCE(role, '')) = 'reporter' THEN 1
+                       ELSE 2 END,
+                  CASE WHEN LOWER(email) = LOWER(%s) THEN 0 ELSE 1 END,
                   created_at ASC
                 LIMIT 1
                 """,
@@ -147,6 +149,7 @@ def _resolve_or_create_supabase_user(
                     phone_email,
                     f"%{clean_digits}",
                     f"%{clean_digits}",
+                    f"%{clean_digits}%",
                     phone_email,
                 ],
             )
@@ -184,15 +187,30 @@ def _resolve_or_create_supabase_user(
                 cursor.execute(
                     """
                     SELECT status FROM public.reporter_applications
-                    WHERE phone LIKE %s
+                    WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
+                       OR (LOWER(COALESCE(email, '')) = LOWER(%s))
                     ORDER BY created_at DESC
                     LIMIT 3
                     """,
-                    [f"%{clean_digits}"],
+                    [f"%{clean_digits}", user_email],
                 )
                 app_rows = cursor.fetchall()
                 if any(str(a[0] or '').lower().strip() in ('approved', 'active') for a in app_rows):
                     user_role = 'reporter'
+                    # Heal profiles table if it still says 'user' so cold launch syncs keep reporter role
+                    if resolved_uuid:
+                        try:
+                            cursor.execute(
+                                """
+                                UPDATE public.profiles
+                                SET role = 'reporter',
+                                    plan = CASE WHEN COALESCE(plan, '') IN ('', 'free') THEN 'reporter' ELSE plan END
+                                WHERE id::text = %s AND LOWER(COALESCE(role, 'user')) = 'user'
+                                """,
+                                [resolved_uuid],
+                            )
+                        except Exception:
+                            pass
     except Exception as e:
         logger.warning(f"[OTP] Supabase profile lookup error: {e}")
 
