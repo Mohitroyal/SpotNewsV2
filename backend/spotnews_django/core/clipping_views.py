@@ -1037,6 +1037,70 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
 
 
+def _ensure_public_user_exists(cursor, user_id):
+    """Guarantee a public.users row exists for user_id so clippings_user_id_fkey never fails."""
+    if not user_id:
+        return
+    cursor.execute("SELECT 1 FROM public.users WHERE id::text = %s LIMIT 1", [str(user_id)])
+    if cursor.fetchone():
+        return
+
+    email = ""
+    full_name = ""
+    plan = "free"
+    is_admin = False
+    phone = None
+
+    try:
+        cursor.execute(
+            "SELECT email, phone, raw_user_meta_data FROM auth.users WHERE id::text = %s LIMIT 1",
+            [str(user_id)],
+        )
+        arow = cursor.fetchone()
+        if arow:
+            email = (arow[0] or "").strip()
+            phone = (arow[1] or "").strip() or None
+            meta = arow[2] if isinstance(arow[2], dict) else (json.loads(arow[2]) if arow[2] else {})
+            full_name = (meta.get("full_name") or meta.get("name") or "").strip()
+    except Exception:
+        pass
+
+    try:
+        cursor.execute(
+            "SELECT email, full_name, plan, role, phone, phone_number FROM profiles WHERE id::text = %s LIMIT 1",
+            [str(user_id)],
+        )
+        prow = cursor.fetchone()
+        if prow:
+            email = email or (prow[0] or "").strip()
+            full_name = full_name or (prow[1] or "").strip()
+            plan = (prow[2] or "free").strip()
+            is_admin = (prow[3] or "").strip().lower() in ("admin", "superadmin")
+            phone = phone or (prow[4] or prow[5] or "").strip() or None
+    except Exception:
+        pass
+
+    safe_email = email or f"{user_id}@user.local"
+    cursor.execute("SELECT 1 FROM public.users WHERE LOWER(email) = LOWER(%s) LIMIT 1", [safe_email])
+    if cursor.fetchone():
+        safe_email = f"{user_id}+dup@user.local"
+
+    safe_phone = phone
+    if safe_phone:
+        cursor.execute("SELECT 1 FROM public.users WHERE phone_number = %s LIMIT 1", [safe_phone])
+        if cursor.fetchone():
+            safe_phone = None
+
+    cursor.execute(
+        """
+        INSERT INTO public.users (id, email, full_name, subscription_plan, credits_remaining, is_admin, is_active, supabase_id, phone_number)
+        VALUES (%s::uuid, %s, %s, %s, 10, %s, true, %s::uuid, %s)
+        ON CONFLICT (id) DO NOTHING
+        """,
+        [str(user_id), safe_email, full_name, plan, is_admin, str(user_id), safe_phone],
+    )
+
+
 @csrf_exempt
 
 def create_clipping(request):
@@ -1158,6 +1222,8 @@ def create_clipping(request):
         }
 
         with connection.cursor() as cursor:
+
+            _ensure_public_user_exists(cursor, user_id)
 
             cursor.execute("""
 
