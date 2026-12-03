@@ -550,6 +550,7 @@ def check_payment_status(request):
                 except Exception:
                     pass
 
+            clean_emails = [e.lower().strip() for e in lookup_emails if e]
             cur.execute("""
                 SELECT id, name, email, phone, status, payment_id, payment_status, reporter_id, valid_until, order_id, id_card_status
                 FROM public.reporter_applications
@@ -558,10 +559,11 @@ def check_payment_status(request):
                    OR LOWER(COALESCE(email, '')) = ANY(%s)
                    OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
                 ORDER BY
+                  CASE WHEN id::text = %s OR user_id::text = %s OR LOWER(COALESCE(email, '')) = ANY(%s) THEN 0 ELSE 1 END,
                   CASE WHEN LOWER(COALESCE(payment_status, '')) = 'paid' OR LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued') THEN 0 ELSE 1 END,
-                  created_at DESC
+                  COALESCE(updated_at, created_at) DESC
                 LIMIT 1
-            """, (identifier, identifier, [e.lower().strip() for e in lookup_emails if e], digits_10, digits_10))
+            """, (identifier, identifier, clean_emails, digits_10, digits_10, identifier, identifier, clean_emails))
 
         row = cur.fetchone()
         if not row:

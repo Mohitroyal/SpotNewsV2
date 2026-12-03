@@ -974,18 +974,35 @@ def admin_unlock_id_card(request, user_id):
                         if not digits_10 and prow[1]:
                             digits_10 = "".join(filter(str.isdigit, prow[1]))[-10:]
 
+                is_phone_email = (not email_q) or email_q.endswith("@phone.user")
+                cursor.execute("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM public.reporter_applications
+                        WHERE (%s != '' AND (user_id::text = %s OR id::text = %s))
+                           OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                    )
+                """, [target_user_id, target_user_id, target_user_id, email_q, email_q])
+                has_exact = bool(cursor.fetchone()[0])
+
                 cursor.execute("""
                     SELECT id::text, status, id_card_status, payment_status, payment_id, reporter_id, valid_until
                     FROM public.reporter_applications
                     WHERE (%s != '' AND user_id::text = %s)
                        OR (%s != '' AND id::text = %s)
                        OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
-                       OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                       OR (%s AND %s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s AND (user_id IS NULL OR user_id::text = %s))
                     ORDER BY
+                      CASE WHEN (%s != '' AND (user_id::text = %s OR id::text = %s)) OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s)) THEN 0 ELSE 1 END,
                       CASE WHEN LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued') OR LOWER(COALESCE(payment_status, '')) = 'paid' THEN 0 ELSE 1 END,
-                      created_at DESC
+                      COALESCE(updated_at, created_at) DESC
                     LIMIT 1
-                """, [target_user_id, target_user_id, target_user_id, target_user_id, email_q, email_q, digits_10, digits_10])
+                """, [
+                    target_user_id, target_user_id,
+                    target_user_id, target_user_id,
+                    email_q, email_q,
+                    (not has_exact and is_phone_email), digits_10, digits_10, target_user_id,
+                    target_user_id, target_user_id, target_user_id, email_q, email_q,
+                ])
                 row = cursor.fetchone()
                 if not row:
                     return JsonResponse({
@@ -1092,8 +1109,17 @@ def admin_unlock_id_card(request, user_id):
             if not resolved_email and digits_10:
                 resolved_email = f"{digits_10}@phone.user"
 
-            # 2. Look up existing reporter_applications row
+            # 2. Look up existing reporter_applications row strictly preferring exact user_id / email
             uid_match = valid_uid or target_user_id
+            is_phone_email = (not resolved_email) or resolved_email.endswith("@phone.user")
+            cursor.execute("""
+                SELECT EXISTS (
+                    SELECT 1 FROM public.reporter_applications
+                    WHERE (%s != '' AND (user_id::text = %s OR id::text = %s))
+                       OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                )
+            """, [uid_match, uid_match, target_user_id, resolved_email, resolved_email])
+            has_exact = bool(cursor.fetchone()[0])
 
             if action == "lock":
                 cursor.execute("""
@@ -1105,8 +1131,8 @@ def admin_unlock_id_card(request, user_id):
                     WHERE (%s != '' AND user_id::text = %s)
                        OR (%s != '' AND id::text = %s)
                        OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
-                       OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
-                """, [uid_match, uid_match, target_user_id, target_user_id, resolved_email, resolved_email, digits_10, digits_10])
+                       OR (%s AND %s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s AND (user_id IS NULL OR user_id::text = %s))
+                """, [uid_match, uid_match, target_user_id, target_user_id, resolved_email, resolved_email, (not has_exact and is_phone_email), digits_10, digits_10, uid_match])
                 return JsonResponse({
                     "success": True,
                     "unlocked": False,
@@ -1121,12 +1147,17 @@ def admin_unlock_id_card(request, user_id):
                 WHERE (%s != '' AND user_id::text = %s)
                    OR (%s != '' AND id::text = %s)
                    OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
-                   OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                   OR (%s AND %s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s AND (user_id IS NULL OR user_id::text = %s))
                 ORDER BY
+                  CASE WHEN (%s != '' AND (user_id::text = %s OR id::text = %s)) OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s)) THEN 0 ELSE 1 END,
                   CASE WHEN LOWER(COALESCE(id_card_status, '')) IN ('paid', 'issued') OR LOWER(COALESCE(payment_status, '')) = 'paid' THEN 0 ELSE 1 END,
-                  created_at DESC
+                  COALESCE(updated_at, created_at) DESC
                 LIMIT 1
-            """, [uid_match, uid_match, target_user_id, target_user_id, resolved_email, resolved_email, digits_10, digits_10])
+            """, [
+                uid_match, uid_match, target_user_id, target_user_id, resolved_email, resolved_email,
+                (not has_exact and is_phone_email), digits_10, digits_10, uid_match,
+                uid_match, uid_match, target_user_id, resolved_email, resolved_email,
+            ])
             app_row = cursor.fetchone()
 
             gen_rep_id = f"SNP-TS-{datetime.now().year}-{random.randint(100000, 999999)}"
@@ -1160,22 +1191,28 @@ def admin_unlock_id_card(request, user_id):
                         id_card_status = 'paid',
                         payment_status = 'paid',
                         payment_id = %s,
-                        reporter_id = %s,
+                        reporter_id = COALESCE(NULLIF(reporter_id, ''), %s),
                         valid_until = COALESCE(valid_until, NOW() + interval '365 days'),
                         updated_at = NOW()
                     WHERE id::text = %s
-                    RETURNING valid_until
+                       OR (%s != '' AND user_id::text = %s)
+                       OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
                 """, [
                     valid_uid,
                     resolved_name,
-                    resolved_phone or digits_10,
+                    resolved_phone or "",
                     resolved_email,
                     resolved_district,
                     resolved_state,
                     final_pay_id,
                     final_rep_id,
                     app_id,
+                    uid_match,
+                    uid_match,
+                    resolved_email,
+                    resolved_email,
                 ])
+                cursor.execute("SELECT valid_until FROM public.reporter_applications WHERE id::text = %s LIMIT 1", [app_id])
                 vu_row = cursor.fetchone()
                 valid_until_val = vu_row[0] if vu_row else None
             else:
