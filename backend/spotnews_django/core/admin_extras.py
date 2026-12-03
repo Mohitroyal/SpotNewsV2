@@ -1029,6 +1029,10 @@ def admin_unlock_id_card(request, user_id):
     except Exception:
         data = {}
 
+    action = (
+        data.get("action")
+        or ("lock" if request.path.rstrip("/").endswith("/lock-id-card") else "unlock")
+    ).strip().lower()
     email_in = (data.get("email") or "").strip().lower()
     phone_in = (data.get("phone_number") or data.get("phone") or "").strip()
     name_in = (data.get("full_name") or data.get("name") or "").strip()
@@ -1090,6 +1094,27 @@ def admin_unlock_id_card(request, user_id):
 
             # 2. Look up existing reporter_applications row
             uid_match = valid_uid or target_user_id
+
+            if action == "lock":
+                cursor.execute("""
+                    UPDATE public.reporter_applications
+                    SET id_card_status = 'none',
+                        payment_status = 'unpaid',
+                        payment_id = NULL,
+                        updated_at = NOW()
+                    WHERE (%s != '' AND user_id::text = %s)
+                       OR (%s != '' AND id::text = %s)
+                       OR (%s != '' AND LOWER(COALESCE(email, '')) = LOWER(%s))
+                       OR (%s != '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                """, [uid_match, uid_match, target_user_id, target_user_id, resolved_email, resolved_email, digits_10, digits_10])
+                return JsonResponse({
+                    "success": True,
+                    "unlocked": False,
+                    "id_card_status": "none",
+                    "payment_status": "unpaid",
+                    "payment_id": None,
+                })
+
             cursor.execute("""
                 SELECT id::text, reporter_id, payment_id, id_card_status, valid_until
                 FROM public.reporter_applications

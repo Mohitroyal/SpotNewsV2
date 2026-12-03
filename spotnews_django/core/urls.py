@@ -58,6 +58,8 @@ urlpatterns = [
     path('v1/admin/id-payments/verify-upi/', admin_verify_upi_payment),
     path('v1/admin/users/<str:user_id>/unlock-id-card', admin_unlock_id_card, name='admin_unlock_id_card'),
     path('v1/admin/users/<str:user_id>/unlock-id-card/', admin_unlock_id_card),
+    path('v1/admin/users/<str:user_id>/lock-id-card', admin_unlock_id_card, name='admin_lock_id_card'),
+    path('v1/admin/users/<str:user_id>/lock-id-card/', admin_unlock_id_card),
     path('v1/admin/users/<str:user_id>/id-card', admin_unlock_id_card, name='admin_user_id_card'),
     path('v1/admin/users/<str:user_id>/id-card/', admin_unlock_id_card),
     path('v1/admin/users/<str:user_id>/role', admin_user_role, name='admin_user_role'),
