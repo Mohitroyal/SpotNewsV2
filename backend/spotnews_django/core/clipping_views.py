@@ -832,6 +832,8 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             current_cl['generation_status'] = 'completed'
             current_cl['png_url'] = png_url
             current_cl['pdf_url'] = pdf_url
+            if exact_loc and not current_cl.get('exact_location'):
+                current_cl['exact_location'] = exact_loc
             if mp4_url:
                 current_cl['mp4_url'] = mp4_url
 
@@ -1191,39 +1193,59 @@ def create_clipping(request):
 
         
 
-        req_state = data.get('state') or 'Andhra Pradesh'
+        req_state = (data.get('state') or '').strip() or 'Andhra Pradesh'
 
-        req_district = data.get('district') or 'All'
-
-        data['state'] = req_state
-
-        data['district'] = req_district
-
-
-
-        # Insert into Database with 'processing' status
-
-        custom_layout_data = {
-
-            **data,
-
-            "videoUrl": data.get("video_url") or data.get("videoUrl"),
-
-            "video_url": data.get("video_url") or data.get("videoUrl"),
-
-            "reporterName": data.get("reporter_name"),
-
-            "imageUrls": data.get("image_urls", []),
-
-            "state": req_state,
-
-            "district": req_district,
-
-        }
+        req_district = (data.get('district') or '').strip() or 'All'
 
         with connection.cursor() as cursor:
 
             _ensure_public_user_exists(cursor, user_id)
+
+            # Fallback to the reporter's registered district/state if request arrived with generic "All"
+            if req_district.lower() in ('all', 'all districts', '') and user_id:
+                try:
+                    cursor.execute("SELECT district, state FROM public.profiles WHERE id = %s", [user_id])
+                    prow = cursor.fetchone()
+                    if prow and prow[0] and str(prow[0]).strip().lower() not in ('all', 'all districts', ''):
+                        req_district = str(prow[0]).strip()
+                        if prow[1] and str(prow[1]).strip().lower() not in ('all', ''):
+                            req_state = str(prow[1]).strip()
+                    else:
+                        cursor.execute(
+                            "SELECT district, state FROM public.reporter_applications WHERE user_id = %s ORDER BY created_at DESC LIMIT 1",
+                            [user_id],
+                        )
+                        arow = cursor.fetchone()
+                        if arow and arow[0] and str(arow[0]).strip().lower() not in ('all', 'all districts', ''):
+                            req_district = str(arow[0]).strip()
+                            if arow[1] and str(arow[1]).strip().lower() not in ('all', ''):
+                                req_state = str(arow[1]).strip()
+                except Exception as loc_err:
+                    print(f"[REPORTER LOCATION FALLBACK WARN] {loc_err}")
+
+            data['state'] = req_state
+
+            data['district'] = req_district
+
+            # Insert into Database with 'processing' status
+
+            custom_layout_data = {
+
+                **data,
+
+                "videoUrl": data.get("video_url") or data.get("videoUrl"),
+
+                "video_url": data.get("video_url") or data.get("videoUrl"),
+
+                "reporterName": data.get("reporter_name"),
+
+                "imageUrls": data.get("image_urls", []),
+
+                "state": req_state,
+
+                "district": req_district,
+
+            }
 
             cursor.execute("""
 
