@@ -58,6 +58,37 @@ class GrokService:
 
 
 
+    def format_local(self, content: str, language: str = "te", image_count: int = 1, headline: str = "") -> Dict[str, Any]:
+        """Instant offline/local article structuring without waiting on external LLM APIs."""
+        if not content or not str(content).strip():
+            content = "తాజా వార్తా కథనం మరియు వివరాలు."
+        clean_sum, clean_bps = self._extract_summary_and_bullets(content)
+        sections = [p.strip() for p in content.split("\n\n") if p.strip()] or [content]
+        caption_fallbacks = {
+            "te": ["కార్యక్రమానికి సంబంధించిన ముఖ్య చిత్రం.", "తాజా పరిణామంపై అదనపు దృశ్యం."],
+            "hi": ["इवेंट के मुख्य क्षण की फोटो।", "नवीनतम विकास पर अतिरिक्त दृष्टिकोण।"],
+            "kn": ["ಕಾರ್ಯಕ್ರಮದ ಪ್ರಮುಖ ಕ್ಷಣವನ್ನು ಸೆರೆಹಿಡಿಯುವ ಫೋಟೋ.", "ಇತ್ತೀಚಿನ ಬೆಳವಣಿಗೆಯ ಕುರಿತು ಹೆಚ್ಚುವರಿ ನೋಟ."],
+            "ta": ["நிகழ்வின் முக்கிய தருணத்தை படம்பிடிக்கும் புகைப்படம்.", "சமீபத்திய வளர்ச்சியின் கூடுதல் பார்வை."],
+            "ml": ["ഇവന്റിന്റെ പ്രധാന നിമിഷം പകർത്തുന്ന ഫോട്ടോ.", "സമീപകാല വികസനത്തെക്കുറിച്ചുള്ള അധിക കാഴ്ചപ്പാട്."],
+            "en": ["", ""] if image_count == 2 else ["Photo capturing the key moment of the event.", "Additional perspective on the recent development."]
+        }
+        lang_key = language.lower()
+        reverse_map = {v.lower(): k for k, v in language_map.items()}
+        if lang_key in reverse_map:
+            lang_key = reverse_map[lang_key]
+        caps = caption_fallbacks.get(lang_key, caption_fallbacks["en"])
+        resolved_hl = (headline or "").strip() or (sections[0][:60] + "..." if len(sections[0]) > 60 else sections[0])
+        return {
+            "headline": resolved_hl,
+            "subheadline": "",
+            "sections": sections,
+            "dateline": "",
+            "byline": "",
+            "image_captions": caps,
+            "summary": clean_sum,
+            "bullet_points": clean_bps,
+        }
+
     async def format_article(self, content: str, language: str = "te", image_count: int = 1) -> Dict[str, Any]:
 
         """Formats and structures news article text."""
@@ -151,13 +182,9 @@ class GrokService:
                 models_to_try = [
                     "llama-3.3-70b-versatile",
                     "llama-3.1-8b-instant",
-                    "llama3-70b-8192",
-                    "llama3-8b-8192",
-                    "mixtral-8x7b-32768",
-                    "gemma2-9b-it",
                 ]
         else:
-            models_to_try = [env_model] if env_model else ["grok-2-latest", "grok-2", "grok-beta"]
+            models_to_try = [env_model] if env_model else ["grok-2-latest", "grok-2"]
 
         normalized = None
         import asyncio
@@ -175,7 +202,7 @@ class GrokService:
 
             try:
 
-                async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0)) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
 
                     response = await client.post(url, headers=headers, json=payload)
 
@@ -219,62 +246,7 @@ class GrokService:
 
 
         if not normalized:
-
-            # Fallback to local parsing of content if AI calls fail
-
-            clean_sum, clean_bps = self._extract_summary_and_bullets(content)
-
-            sections = [p.strip() for p in content.split("\n\n") if p.strip()] or [content]
-
-            
-
-            caption_fallbacks = {
-
-                "te": ["కార్యక్రమానికి సంబంధించిన ముఖ్య చిత్రం.", "తాజా పరిణామంపై అదనపు దృశ్యం."],
-
-                "hi": ["इवेंट के मुख्य क्षण की फोटो।", "नवीनतम विकास पर अतिरिक्त दृष्टिकोण।"],
-
-                "kn": ["ಕಾರ್ಯಕ್ರಮದ ಪ್ರಮುಖ ಕ್ಷಣವನ್ನು ಸೆರೆಹಿಡಿಯುವ ಫೋಟೋ.", "ಇತ್ತೀಚಿನ ಬೆಳವಣಿಗೆಯ ಕುರಿತು ಹೆಚ್ಚುವರಿ ನೋಟ."],
-
-                "ta": ["நிகழ்வின் முக்கிய தருணத்தை படம்பிடிக்கும் புகைப்படம்.", "சமீபத்திய வளர்ச்சியின் கூடுதல் பார்வை."],
-
-                "ml": ["ഇവന്റിന്റെ പ്രധാന നിമിഷം പകർത്തുന്ന ഫോട്ടോ.", "സമീപകാല വികസനത്തെക്കുറിച്ചുള്ള അധിക കാഴ്ചപ്പാട്."],
-
-                "en": ["", ""] if image_count == 2 else ["Photo capturing the key moment of the event.", "Additional perspective on the recent development."]
-
-            }
-
-            lang_key = language.lower()
-
-            reverse_map = {v.lower(): k for k, v in language_map.items()}
-
-            if lang_key in reverse_map:
-
-                lang_key = reverse_map[lang_key]
-
-            caps = caption_fallbacks.get(lang_key, caption_fallbacks["en"])
-
-
-
-            return {
-
-                "headline": sections[0][:60] + "..." if len(sections[0]) > 60 else sections[0],
-
-                "subheadline": "",
-
-                "sections": sections,
-
-                "dateline": "",
-
-                "byline": "",
-
-                "image_captions": caps,
-
-                "summary": clean_sum,
-
-                "bullet_points": clean_bps
-
-            }
+            return self.format_local(content, language, image_count)
 
 
 

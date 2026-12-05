@@ -152,24 +152,32 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                     
 
-            await update_stage("Formatting Article with AI...", 15)
-
-            # 2. Text Translation & Formatting via Grok
-
-            formatted_data = await grok_service.format_article(content, language, image_count)
-            if len(image_urls) == 2 and formatted_data.get("image_captions"):
-                placeholder_caps = {
-                    "photo capturing the key moment of the event",
-                    "additional perspective on the recent development",
-                }
-                formatted_data["image_captions"] = [
-                    "" if (isinstance(c, str) and c.strip().rstrip(".").lower() in placeholder_caps) else c
-                    for c in formatted_data["image_captions"]
-                ]
-
-            
-
+            # 2. Fast local formatting when headline/content are already supplied; invoke AI only when needed
             original_template_id = str(data.get("template_id") or "classic").strip()
+            is_custom_hint = (
+                original_template_id == "custom"
+                or data.get("logo_id") == "custom"
+                or "custom" in original_template_id
+                or data.get("show_summary") is True
+            )
+            wants_ai_hl = bool(data.get("generate_headline") or data.get("generateHeadline") or data.get("autoGenerateHeadline"))
+            has_user_hl = bool(str(data.get("headline") or "").strip())
+
+            if has_user_hl and not wants_ai_hl and not is_custom_hint:
+                await update_stage("Preparing newspaper layout...", 25)
+                formatted_data = grok_service.format_local(content, language, image_count, headline=str(data.get("headline") or "").strip())
+            else:
+                await update_stage("Formatting Article with AI...", 15)
+                formatted_data = await grok_service.format_article(content, language, image_count)
+                if len(image_urls) == 2 and formatted_data.get("image_captions"):
+                    placeholder_caps = {
+                        "photo capturing the key moment of the event",
+                        "additional perspective on the recent development",
+                    }
+                    formatted_data["image_captions"] = [
+                        "" if (isinstance(c, str) and c.strip().rstrip(".").lower() in placeholder_caps) else c
+                        for c in formatted_data["image_captions"]
+                    ]
 
             normalized_id = original_template_id.lower().replace(" ", "").replace("_", "").replace("-", "")
 
@@ -455,10 +463,14 @@ def run_clipping_generation_background(clipping_id, data, user_id):
         timestamp = int(time.time())
 
         png_url = storage_service.upload_file(temp_png, f"clippings/{clipping_id}_{timestamp}.png")
-
-        pdf_url = storage_service.upload_file(temp_pdf, f"clippings/{clipping_id}_{timestamp}.pdf")
         if not png_url:
             raise RuntimeError("Generated clipping image upload failed - png_url is empty")
+
+        pdf_url = ""
+        try:
+            pdf_url = storage_service.upload_file(temp_pdf, f"clippings/{clipping_id}_{timestamp}.pdf")
+        except Exception as pdf_err:
+            print(f"[BACKGROUND PDF UPLOAD WARN] Non-fatal PDF upload failure for {clipping_id}: {pdf_err}")
 
         
 

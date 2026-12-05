@@ -4046,7 +4046,7 @@ class RenderService:
 
                                         }, { once: true });
 
-                                        setTimeout(resolve, 8000);
+                                        setTimeout(resolve, 5000);
 
                                     });
 
@@ -4062,7 +4062,7 @@ class RenderService:
 
                         try:
 
-                            await page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+                            await page.evaluate("Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), new Promise(r => setTimeout(r, 1500))])")
 
                         except Exception:
 

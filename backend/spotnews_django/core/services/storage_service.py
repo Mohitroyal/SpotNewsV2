@@ -67,9 +67,11 @@ class StorageService:
     def upload_file(self, file_path: str, destination_path: str, content_type: str | None = None) -> str:
         """
         Upload a file to Supabase Storage and return its guaranteed-absolute public URL.
-        Raises an exception if the upload fails to ensure silent failures do not happen.
+        Retries transient disconnects/timeouts and falls back to a fresh httpx upload so
+        keep-alive socket drops never fail an otherwise completed render.
         """
-        self.validate_storage()
+        if not self.supabase:
+            raise Exception("Supabase credentials missing from configuration")
         if not content_type:
             if destination_path.endswith(".png"):
                 content_type = "image/png"
@@ -77,24 +79,52 @@ class StorageService:
                 content_type = "application/pdf"
             else:
                 content_type = "application/octet-stream"
-        try:
-            with open(file_path, "rb") as f:
-                self.supabase.storage.from_(self.bucket).upload(
-                    path=destination_path,
-                    file=f,
-                    file_options={
+
+        import time
+        import httpx
+
+        with open(file_path, "rb") as f:
+            payload_bytes = f.read()
+
+        last_err = None
+        for attempt in range(3):
+            if attempt > 0:
+                time.sleep(0.5 * attempt)
+            try:
+                if attempt == 0:
+                    self.supabase.storage.from_(self.bucket).upload(
+                        path=destination_path,
+                        file=payload_bytes,
+                        file_options={
+                            "x-upsert": "true",
+                            "content-type": content_type,
+                            "cache-control": "public, max-age=3600",
+                        },
+                    )
+                else:
+                    base = (getattr(settings, 'SUPABASE_URL', None) or "").rstrip("/")
+                    key = getattr(settings, 'SUPABASE_SERVICE_ROLE_KEY', None) or ""
+                    upload_url = f"{base}/storage/v1/object/{self.bucket}/{destination_path}"
+                    headers = {
+                        "apikey": key,
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": content_type,
                         "x-upsert": "true",
-                        "content-type": content_type,
-                        "cache-control": "public, max-age=3600"
-                    },
-                )
-            # Always build URL ourselves — SDK version-agnostic
-            url = _supabase_public_url(destination_path)
-            print(f"[STORAGE] Uploaded to Supabase → {url}")
-            return url
-        except Exception as e:
-            print(f"[STORAGE] Supabase upload failed: {e}")
-            raise Exception(f"Supabase upload failed: {e}")
+                        "cache-control": "public, max-age=3600",
+                    }
+                    with httpx.Client(timeout=httpx.Timeout(25.0, connect=8.0)) as client:
+                        resp = client.post(upload_url, headers=headers, content=payload_bytes)
+                        if resp.status_code >= 400:
+                            raise Exception(f"HTTP {resp.status_code}: {resp.text[:160]}")
+
+                url = _supabase_public_url(destination_path)
+                print(f"[STORAGE] Uploaded to Supabase (attempt {attempt + 1}) -> {url}")
+                return url
+            except Exception as e:
+                last_err = e
+                print(f"[STORAGE] Supabase upload attempt {attempt + 1} failed: {e}")
+
+        raise Exception(f"Supabase upload failed: {last_err}")
 
     def create_signed_url(self, destination_path: str, expires_in: int = 3600) -> str:
         """
