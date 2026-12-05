@@ -3714,31 +3714,21 @@ class RenderService:
 
                 
 
-                # 2. Find the actual content, ignoring the bottom border region
-
+                # 2. Find the actual content row in native C (avoids holding Python GIL during per-pixel loops)
                 last_content_row = 0
-
                 margin_x = max(15, int(width * 0.02))
-
-                for y in range(height - border_height - 1, -1, -1):
-
-                    has_content = False
-
-                    for x in range(margin_x, width - margin_x, 2): 
-
-                        r, g, b = pixels[x, y]
-
-                        if not is_bg(r, g, b):
-
-                            has_content = True
-
-                            break
-
-                    if has_content:
-
-                        last_content_row = y
-
-                        break
+                scan_bottom = height - border_height
+                if scan_bottom > 0 and width - margin_x > margin_x:
+                    from PIL import ImageChops
+                    region = img_rgb.crop((margin_x, 0, width - margin_x, scan_bottom))
+                    r_ch, g_ch, b_ch = region.split()
+                    mr = r_ch.point(lambda v: 255 if v < 235 else 0)
+                    mg = g_ch.point(lambda v: 255 if v < 235 else 0)
+                    mb = b_ch.point(lambda v: 255 if v < 220 else 0)
+                    mask = ImageChops.lighter(ImageChops.lighter(mr, mg), mb)
+                    bbox = mask.getbbox()
+                    if bbox:
+                        last_content_row = bbox[3] - 1
 
                 
 

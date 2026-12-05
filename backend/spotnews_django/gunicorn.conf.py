@@ -1,8 +1,9 @@
 import os
 
 bind = f"0.0.0.0:{os.environ.get('PORT', '8000')}"
-# Use 1 worker on 512MB RAM instances to prevent OOM when Playwright Chromium runs
-workers = 1
+# 2 workers fit comfortably within 2 GB RAM ($25/mo Standard) while preventing
+# Chromium/Pillow renders from stalling health checks or concurrent API requests
+workers = int(os.environ.get("WEB_CONCURRENCY", "2"))
 threads = 4
 # max_requests disabled (0) so Gunicorn never kills in-flight background generation threads
 max_requests = 0
