@@ -464,7 +464,7 @@ def admin_id_payments(request):
                     "status": (app_status or "active").lower(),
                     "payment_id": pid_clean,
                     "order_id": (oid or "").strip(),
-                    "payment_method": "free" if is_free else ("upi_qr" if (method == "upi_qr" or pid_clean.lower().startswith(("upi_", "utr_"))) else "razorpay"),
+                    "payment_method": "free" if is_free else ("upi_qr" if (not pid_clean.lower().startswith("pay_") and (method == "upi_qr" or pid_clean.lower().startswith(("upi_", "utr_")))) else "razorpay"),
                     "amount_inr": round(amt_inr, 2),
                     "paid_at": to_ist_iso(paid_dt),
                     "_dt": paid_dt,
@@ -564,9 +564,27 @@ def admin_id_payments(request):
                             synced_count += 1
                             try:
                                 cursor.execute(
-                                    "UPDATE public.payments SET amount = %s WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
+                                    "UPDATE public.payments SET amount = %s, payment_status = 'captured', status = 'success' WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
                                     [real_amt, pid_val],
                                 )
+                                if cursor.rowcount == 0:
+                                    cursor.execute("""
+                                        INSERT INTO public.payments (
+                                            id, application_id, amount, currency, payment_status, status, payment_method,
+                                            razorpay_payment_id, razorpay_order_id, notes, created_at
+                                        ) VALUES (
+                                            gen_random_uuid(), %s, %s, 'INR', 'captured', 'success', %s,
+                                            %s, %s, %s::jsonb, %s
+                                        )
+                                    """, [
+                                        item.get("application_id") or None,
+                                        real_amt,
+                                        rp_method or "razorpay",
+                                        pid_val,
+                                        rp_oid or item.get("order_id") or None,
+                                        json.dumps({"name": item.get("name") or "", "email": item.get("email") or "", "phone": item.get("phone") or "", "reconciled": True}),
+                                        rp_dt,
+                                    ])
                             except Exception:
                                 pass
                         if rp_contact and not item["phone"]:
@@ -696,9 +714,29 @@ def admin_id_payments(request):
                                             item["amount_inr"] = real_amt
                                             synced_count += 1
                                             cursor.execute(
-                                                "UPDATE public.payments SET amount = %s WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
+                                                "UPDATE public.payments SET amount = %s, payment_status = 'captured', status = 'success' WHERE razorpay_payment_id = %s AND COALESCE(amount, 0) = 0",
                                                 [real_amt, pid_val],
                                             )
+                                            if cursor.rowcount == 0:
+                                                rp_ts = rp.get("created_at")
+                                                rp_created = datetime.fromtimestamp(rp_ts, tz=timezone.utc) if rp_ts else now_ist
+                                                cursor.execute("""
+                                                    INSERT INTO public.payments (
+                                                        id, application_id, amount, currency, payment_status, status, payment_method,
+                                                        razorpay_payment_id, razorpay_order_id, notes, created_at
+                                                    ) VALUES (
+                                                        gen_random_uuid(), %s, %s, 'INR', 'captured', 'success', %s,
+                                                        %s, %s, %s::jsonb, %s
+                                                    )
+                                                """, [
+                                                    item.get("application_id") or None,
+                                                    real_amt,
+                                                    (rp.get("method") or "razorpay").strip(),
+                                                    pid_val,
+                                                    (rp.get("order_id") or item.get("order_id") or None),
+                                                    json.dumps({"name": item.get("name") or "", "email": item.get("email") or "", "phone": item.get("phone") or "", "reconciled": True}),
+                                                    rp_created,
+                                                ])
                             except Exception:
                                 pass
 
