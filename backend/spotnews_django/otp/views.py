@@ -8,7 +8,7 @@ import hashlib
 import random
 import django.utils.timezone
 from django.conf import settings
-from django.db import connection
+from django.db import connection, OperationalError, InterfaceError, close_old_connections
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth import login, logout
@@ -20,6 +20,29 @@ from .services.msg91_service import MSG91Service
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _run_otp_db_with_retry(fn, attempts=3, delay=0.4):
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            close_old_connections()
+            return fn()
+        except Exception as err:
+            last_err = err
+            msg = str(err or "").lower()
+            transient = isinstance(err, (OperationalError, InterfaceError)) or any(
+                k in msg for k in ("eauthquery", "auth_query", "connection to server", "timeout expired", "closed")
+            )
+            try:
+                connection.close()
+            except Exception:
+                pass
+            if not transient or attempt + 1 >= attempts:
+                raise
+            time.sleep(delay * (attempt + 1))
+    raise last_err
+
 
 SUPER_ADMIN_PHONES = ("9346843889", "7668886666")
 NOT_REGISTERED_MSG = (
@@ -277,24 +300,28 @@ def send_otp_api(request):
                 "message": NOT_REGISTERED_MSG,
             }, status=404)
         
-        recent_count = OTPVerification.objects.filter(
-            mobile=normalized, 
-            created_at__gte=now() - django.utils.timezone.timedelta(minutes=10)
-        ).count()
+        recent_count = _run_otp_db_with_retry(
+            lambda: OTPVerification.objects.filter(
+                mobile=normalized,
+                created_at__gte=now() - django.utils.timezone.timedelta(minutes=10),
+            ).count()
+        )
         if recent_count >= 15:
             print(f"[OTP] Rate-limited phone ending {clean_digits[-4:]} ({recent_count} in 10m)", flush=True)
             return JsonResponse({"success": False, "message": "Too many requests. Please wait a few minutes."}, status=429)
 
         otp_val = str(random.randint(100000, 999999))
         otp_hash = make_password(otp_val)
-        
+
         msg_resp = MSG91Service.send_otp(normalized, otp_val)
-        
+
         if msg_resp.get("success"):
-            OTPVerification.objects.create(
-                mobile=normalized,
-                otp_hash=otp_hash,
-                request_id=msg_resp.get("request_id")
+            _run_otp_db_with_retry(
+                lambda: OTPVerification.objects.create(
+                    mobile=normalized,
+                    otp_hash=otp_hash,
+                    request_id=msg_resp.get("request_id"),
+                )
             )
             return JsonResponse({"success": True, "message": "OTP request accepted", "request_id": msg_resp.get("request_id")})
         else:
@@ -326,9 +353,11 @@ def verify_otp_api(request):
         is_super_admin = any(clean_digits.endswith(p) for p in SUPER_ADMIN_PHONES)
         is_master_otp = is_super_admin and otp_val == "000000"
 
-        otp_record = OTPVerification.objects.filter(
-            mobile=mobile, status='PENDING'
-        ).order_by('-created_at').first()
+        otp_record = _run_otp_db_with_retry(
+            lambda: OTPVerification.objects.filter(
+                mobile=mobile, status='PENDING'
+            ).order_by('-created_at').first()
+        )
         
         if not otp_record and not is_master_otp:
             return JsonResponse({"success": False, "message": "No pending OTP found. Please request a new OTP."}, status=400)
