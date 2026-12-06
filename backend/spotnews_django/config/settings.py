@@ -91,7 +91,7 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': dj_database_url.config(
         default=os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR}/db.sqlite3"),
-        conn_max_age=60,
+        conn_max_age=20,
         conn_health_checks=True,
     )
 }
@@ -99,6 +99,10 @@ if DATABASES['default'].get('ENGINE', '').endswith('postgresql'):
     DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = True
     DATABASES['default'].setdefault('OPTIONS', {})
     DATABASES['default']['OPTIONS'].setdefault('connect_timeout', 10)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives', 1)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives_idle', 30)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives_interval', 10)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives_count', 3)
 
 AUTH_PASSWORD_VALIDATORS = []
 AUTH_USER_MODEL = 'accounts.User'

@@ -1,17 +1,11 @@
 import json
-
 import uuid
-
+import time
 import threading
-
 from datetime import datetime, timedelta
-
 from django.http import JsonResponse
-
-from django.db import connection
-
+from django.db import connection, OperationalError, InterfaceError, close_old_connections
 from django.views.decorators.csrf import csrf_exempt
-
 from .views import check_jwt
 
 
@@ -39,6 +33,37 @@ from .location_helper import extract_exact_location, RAW_LOGO_DATA_URI
 
 _INSTANCE_GENERATION_SEMAPHORE = threading.Semaphore(1)
 
+
+def _is_transient_db_error(err):
+    if isinstance(err, (OperationalError, InterfaceError)):
+        return True
+    msg = str(err or "").lower()
+    return any(tok in msg for tok in (
+        "eauthquery", "auth_query", "connection to server", "timeout expired",
+        "server closed the connection", "ssl connection has been closed",
+        "connection reset", "could not connect", "terminating connection"
+    ))
+
+
+def _run_db_with_retry(fn, attempts=4, delay=0.4):
+    """Retry transient Postgres/Supavisor errors (e.g. EAUTHQUERY) after closing stale connections."""
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            close_old_connections()
+            return fn()
+        except Exception as err:
+            last_err = err
+            try:
+                connection.close()
+            except Exception:
+                pass
+            if not _is_transient_db_error(err) or attempt + 1 >= attempts:
+                raise
+            time.sleep(delay * (attempt + 1))
+    raise last_err
+
+
 def run_clipping_generation_background(clipping_id, data, user_id):
 
     """
@@ -60,15 +85,23 @@ def run_clipping_generation_background(clipping_id, data, user_id):
         err_msg = "Server busy: Generation queue timeout. Another clipping is currently rendering. Please retry."
         print(f"[CONCURRENCY] Clipping {clipping_id} rejected: instance generation slot occupied.")
         try:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE clippings SET status = %s, custom_layout = %s::jsonb WHERE id = %s",
-                    ['failed', json.dumps({"error": err_msg, "stage": "Server Busy"}), clipping_id]
-                )
-                if not connection.in_atomic_block:
-                    connection.commit()
+            def _mark_busy():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE clippings SET status = %s, custom_layout = %s::jsonb WHERE id = %s",
+                        ['failed', json.dumps({"error": err_msg, "stage": "Server Busy"}), clipping_id]
+                    )
+                    if not connection.in_atomic_block:
+                        connection.commit()
+            _run_db_with_retry(_mark_busy, attempts=3)
         except Exception:
             pass
+        finally:
+            try:
+                close_old_connections()
+                connection.close()
+            except Exception:
+                pass
         return
 
 
@@ -117,37 +150,22 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             
 
             @sync_to_async
-
             def update_stage(stage_msg, progress):
-
                 try:
-
-                    with connection.cursor() as cursor:
-
-                        cursor.execute("SELECT custom_layout FROM clippings WHERE id = %s", [clipping_id])
-
-                        row = cursor.fetchone()
-
-                        cl = {}
-
-                        if row and row[0]:
-
-                            cl = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-
-                        cl['stage'] = stage_msg
-
-                        cl['progress'] = progress
-
-                        cursor.execute("UPDATE clippings SET custom_layout = %s::jsonb WHERE id = %s", [json.dumps(cl), clipping_id])
-
-                        # connection.commit() is usually not needed inside an autocommit thread, but let's be safe:
-
-                        if not connection.in_atomic_block:
-
-                            connection.commit()
-
+                    def _do_stage():
+                        with connection.cursor() as cursor:
+                            cursor.execute("SELECT custom_layout FROM clippings WHERE id = %s", [clipping_id])
+                            row = cursor.fetchone()
+                            cl = {}
+                            if row and row[0]:
+                                cl = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+                            cl['stage'] = stage_msg
+                            cl['progress'] = progress
+                            cursor.execute("UPDATE clippings SET custom_layout = %s::jsonb WHERE id = %s", [json.dumps(cl), clipping_id])
+                            if not connection.in_atomic_block:
+                                connection.commit()
+                    _run_db_with_retry(_do_stage, attempts=3, delay=0.3)
                 except Exception as e:
-
                     print(f"[DEBUG STAGE UPDATE] {e}")
 
                     
@@ -789,31 +807,35 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             is_creator_admin = True
         elif user_id:
             try:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT role, email FROM public.profiles WHERE id = %s LIMIT 1;", [str(user_id)])
-                    prof_row = cursor.fetchone()
-                    if prof_row:
-                        p_role = str(prof_row[0] or "").lower()
-                        p_email = str(prof_row[1] or "").lower()
-                        if p_role in ("superadmin", "admin") or "mohithroyal16450@gmail.com" in p_email:
-                            is_creator_admin = True
+                def _check_creator():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT role, email FROM public.profiles WHERE id = %s LIMIT 1;", [str(user_id)])
+                        return cursor.fetchone()
+                prof_row = _run_db_with_retry(_check_creator, attempts=3, delay=0.3)
+                if prof_row:
+                    p_role = str(prof_row[0] or "").lower()
+                    p_email = str(prof_row[1] or "").lower()
+                    if p_role in ("superadmin", "admin") or "mohithroyal16450@gmail.com" in p_email:
+                        is_creator_admin = True
             except Exception as adm_chk_err:
                 print(f"[BACKGROUND] Error checking creator profile: {adm_chk_err}")
 
         is_auto_approve = is_creator_admin
         if not is_auto_approve:
             try:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT config_value FROM public.app_config WHERE config_key = 'auto_approve_clippings' LIMIT 1;")
-                    cf = cursor.fetchone()
-                    if cf and cf[0]:
-                        if cf[0].strip().lower() in ['true', '1', 'yes']:
-                            is_auto_approve = True
-                        elif cf[0].strip().lower() in ['false', '0', 'no']:
-                            is_auto_approve = False
-                    else:
-                        # Default to True if not explicitly turned off
+                def _check_cfg():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT config_value FROM public.app_config WHERE config_key = 'auto_approve_clippings' LIMIT 1;")
+                        return cursor.fetchone()
+                cf = _run_db_with_retry(_check_cfg, attempts=3, delay=0.3)
+                if cf and cf[0]:
+                    if cf[0].strip().lower() in ['true', '1', 'yes']:
                         is_auto_approve = True
+                    elif cf[0].strip().lower() in ['false', '0', 'no']:
+                        is_auto_approve = False
+                else:
+                    # Default to True if not explicitly turned off
+                    is_auto_approve = True
             except Exception as cf_err:
                 print(f"[BACKGROUND] Error checking auto_approve_clippings: {cf_err}")
                 # Fail-safe default to True for uninterrupted publishing
@@ -833,36 +855,39 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
 
 
-        with connection.cursor() as cursor:
-            cursor.execute('SELECT custom_layout FROM clippings WHERE id = %s', [clipping_id])
-            cl_row = cursor.fetchone()
-            current_cl = {}
-            if cl_row and cl_row[0]:
-                current_cl = cl_row[0] if isinstance(cl_row[0], dict) else json.loads(cl_row[0])
-            current_cl['stage'] = 'Generation Completed'
-            current_cl['progress'] = 100
-            current_cl['generation_status'] = 'completed'
-            current_cl['png_url'] = png_url
-            current_cl['pdf_url'] = pdf_url
-            if exact_loc and not current_cl.get('exact_location'):
-                current_cl['exact_location'] = exact_loc
-            if mp4_url:
-                current_cl['mp4_url'] = mp4_url
+        def _save_completed():
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT custom_layout FROM clippings WHERE id = %s', [clipping_id])
+                cl_row = cursor.fetchone()
+                current_cl = {}
+                if cl_row and cl_row[0]:
+                    current_cl = cl_row[0] if isinstance(cl_row[0], dict) else json.loads(cl_row[0])
+                current_cl['stage'] = 'Generation Completed'
+                current_cl['progress'] = 100
+                current_cl['generation_status'] = 'completed'
+                current_cl['png_url'] = png_url
+                current_cl['pdf_url'] = pdf_url
+                if exact_loc and not current_cl.get('exact_location'):
+                    current_cl['exact_location'] = exact_loc
+                if mp4_url:
+                    current_cl['mp4_url'] = mp4_url
 
-            try:
-                cursor.execute(
-                    'UPDATE clippings SET status = %s, png_url = %s, pdf_url = %s, mp4_url = %s, template_id = %s, publication_name = %s, publication_date = %s, state = %s, district = %s, is_posted = %s, approval_notified = %s, custom_layout = %s::jsonb WHERE id = %s',
-                    [final_status, png_url, pdf_url, mp4_url, template_id, pub_name, pub_date, clip_state, clip_district, final_is_posted, bool(is_auto_approve), json.dumps(current_cl), clipping_id]
-                )
-            except Exception as db_err:
-                print(f'[BACKGROUND ERROR] Failed to update mp4_url or extra columns: {db_err}')
-                connection.rollback()
-                cursor.execute(
-                    'UPDATE clippings SET status = %s, png_url = %s, pdf_url = %s, is_posted = %s, approval_notified = %s, custom_layout = %s::jsonb WHERE id = %s',
-                    [final_status, png_url, pdf_url, final_is_posted, bool(is_auto_approve), json.dumps(current_cl), clipping_id]
-                )
-            if not connection.in_atomic_block:
-                connection.commit()
+                try:
+                    cursor.execute(
+                        'UPDATE clippings SET status = %s, png_url = %s, pdf_url = %s, mp4_url = %s, template_id = %s, publication_name = %s, publication_date = %s, state = %s, district = %s, is_posted = %s, approval_notified = %s, custom_layout = %s::jsonb WHERE id = %s',
+                        [final_status, png_url, pdf_url, mp4_url, template_id, pub_name, pub_date, clip_state, clip_district, final_is_posted, bool(is_auto_approve), json.dumps(current_cl), clipping_id]
+                    )
+                except Exception as db_err:
+                    print(f'[BACKGROUND ERROR] Failed to update mp4_url or extra columns: {db_err}')
+                    connection.rollback()
+                    cursor.execute(
+                        'UPDATE clippings SET status = %s, png_url = %s, pdf_url = %s, is_posted = %s, approval_notified = %s, custom_layout = %s::jsonb WHERE id = %s',
+                        [final_status, png_url, pdf_url, final_is_posted, bool(is_auto_approve), json.dumps(current_cl), clipping_id]
+                    )
+                if not connection.in_atomic_block:
+                    connection.commit()
+
+        _run_db_with_retry(_save_completed, attempts=4, delay=0.4)
 
 
 
@@ -1046,6 +1071,11 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             _INSTANCE_GENERATION_SEMAPHORE.release()
         except Exception:
             pass
+        try:
+            close_old_connections()
+            connection.close()
+        except Exception:
+            pass
 
 
 
@@ -1183,133 +1213,102 @@ def create_clipping(request):
         client_clipping_id = data.get("id") or data.get("clipping_id")
         if client_clipping_id:
             try:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT id, status, headline, template_id FROM clippings WHERE id = %s", [str(client_clipping_id)])
-                    existing = cursor.fetchone()
-                    if existing:
-                        existing_id, existing_status, existing_headline, existing_template_id = existing
-                        return JsonResponse({
-                            "success": True,
-                            "data": {
-                                "id": existing_id,
-                                "status": existing_status,
-                                "headline": existing_headline or headline,
-                                "template_id": existing_template_id or template_id
-                            },
-                            "message": f"Clipping generation status: {existing_status}"
-                        })
+                def _check_existing():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT id, status, headline, template_id FROM clippings WHERE id = %s", [str(client_clipping_id)])
+                        return cursor.fetchone()
+                existing = _run_db_with_retry(_check_existing, attempts=3, delay=0.3)
+                if existing:
+                    existing_id, existing_status, existing_headline, existing_template_id = existing
+                    return JsonResponse({
+                        "success": True,
+                        "data": {
+                            "id": existing_id,
+                            "status": existing_status,
+                            "headline": existing_headline or headline,
+                            "template_id": existing_template_id or template_id
+                        },
+                        "message": f"Clipping generation status: {existing_status}"
+                    })
             except Exception as e:
                 print(f"[IDEMPOTENCY CHECK ERROR] {e}")
 
         clipping_id = str(client_clipping_id) if client_clipping_id else str(uuid.uuid4())
 
-        
-
         req_state = (data.get('state') or '').strip() or 'Andhra Pradesh'
-
         req_district = (data.get('district') or '').strip() or 'All'
 
-        with connection.cursor() as cursor:
+        def _insert_clipping_job():
+            nonlocal req_state, req_district
+            with connection.cursor() as cursor:
+                _ensure_public_user_exists(cursor, user_id)
 
-            _ensure_public_user_exists(cursor, user_id)
+                # Fallback to the reporter's registered district/state if request arrived with generic "All"
+                if req_district.lower() in ('all', 'all districts', '') and user_id:
+                    try:
+                        cursor.execute("SELECT district, state FROM public.profiles WHERE id = %s", [user_id])
+                        prow = cursor.fetchone()
+                        if prow and prow[0] and str(prow[0]).strip().lower() not in ('all', 'all districts', ''):
+                            req_district = str(prow[0]).strip()
+                            if prow[1] and str(prow[1]).strip().lower() not in ('all', ''):
+                                req_state = str(prow[1]).strip()
+                        else:
+                            cursor.execute(
+                                "SELECT district, state FROM public.reporter_applications WHERE user_id = %s ORDER BY created_at DESC LIMIT 1",
+                                [user_id],
+                            )
+                            arow = cursor.fetchone()
+                            if arow and arow[0] and str(arow[0]).strip().lower() not in ('all', 'all districts', ''):
+                                req_district = str(arow[0]).strip()
+                                if arow[1] and str(arow[1]).strip().lower() not in ('all', ''):
+                                    req_state = str(arow[1]).strip()
+                    except Exception as loc_err:
+                        print(f"[REPORTER LOCATION FALLBACK WARN] {loc_err}")
 
-            # Fallback to the reporter's registered district/state if request arrived with generic "All"
-            if req_district.lower() in ('all', 'all districts', '') and user_id:
-                try:
-                    cursor.execute("SELECT district, state FROM public.profiles WHERE id = %s", [user_id])
-                    prow = cursor.fetchone()
-                    if prow and prow[0] and str(prow[0]).strip().lower() not in ('all', 'all districts', ''):
-                        req_district = str(prow[0]).strip()
-                        if prow[1] and str(prow[1]).strip().lower() not in ('all', ''):
-                            req_state = str(prow[1]).strip()
-                    else:
-                        cursor.execute(
-                            "SELECT district, state FROM public.reporter_applications WHERE user_id = %s ORDER BY created_at DESC LIMIT 1",
-                            [user_id],
-                        )
-                        arow = cursor.fetchone()
-                        if arow and arow[0] and str(arow[0]).strip().lower() not in ('all', 'all districts', ''):
-                            req_district = str(arow[0]).strip()
-                            if arow[1] and str(arow[1]).strip().lower() not in ('all', ''):
-                                req_state = str(arow[1]).strip()
-                except Exception as loc_err:
-                    print(f"[REPORTER LOCATION FALLBACK WARN] {loc_err}")
+                data['state'] = req_state
+                data['district'] = req_district
 
-            data['state'] = req_state
+                custom_layout_data = {
+                    **data,
+                    "videoUrl": data.get("video_url") or data.get("videoUrl"),
+                    "video_url": data.get("video_url") or data.get("videoUrl"),
+                    "reporterName": data.get("reporter_name"),
+                    "imageUrls": data.get("image_urls", []),
+                    "state": req_state,
+                    "district": req_district,
+                }
 
-            data['district'] = req_district
+                cursor.execute("""
+                    INSERT INTO clippings (
+                        id, user_id, headline, article_content, language, template_id, status, created_at, custom_layout, state, district
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), %s::jsonb, %s, %s)
+                    ON CONFLICT (id) DO NOTHING
+                """, [clipping_id, user_id, headline, article_content, language, template_id, 'processing', json.dumps(custom_layout_data), req_state, req_district])
+                if not connection.in_atomic_block:
+                    connection.commit()
 
-            # Insert into Database with 'processing' status
-
-            custom_layout_data = {
-
-                **data,
-
-                "videoUrl": data.get("video_url") or data.get("videoUrl"),
-
-                "video_url": data.get("video_url") or data.get("videoUrl"),
-
-                "reporterName": data.get("reporter_name"),
-
-                "imageUrls": data.get("image_urls", []),
-
-                "state": req_state,
-
-                "district": req_district,
-
-            }
-
-            cursor.execute("""
-
-                INSERT INTO clippings (
-
-                    id, user_id, headline, article_content, language, template_id, status, created_at, custom_layout, state, district
-
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), %s::jsonb, %s, %s)
-
-            """, [clipping_id, user_id, headline, article_content, language, template_id, 'processing', json.dumps(custom_layout_data), req_state, req_district])
-
-
-
-            
+        _run_db_with_retry(_insert_clipping_job, attempts=4, delay=0.45)
 
         # Spawn background thread for processing (Django synchronous environment)
-
         thread = threading.Thread(target=run_clipping_generation_background, args=(clipping_id, data, user_id))
-
         thread.daemon = True
-
         thread.start()
 
-        
-
         return JsonResponse({
-
             "success": True,
-
             "data": {
-
                 "id": clipping_id,
-
                 "status": "processing",
-
                 "headline": headline,
-
                 "template_id": template_id
-
             },
-
             "message": "Generation started successfully"
-
         })
 
-        
-
     except Exception as e:
-
         print(f"Error creating clipping: {e}")
-
-        return JsonResponse({"detail": str(e)}, status=400)
+        status_code = 503 if _is_transient_db_error(e) else 400
+        return JsonResponse({"detail": str(e)}, status=status_code)
 
 
 
@@ -1573,15 +1572,17 @@ def get_clipping_status(request, clipping_id):
         return JsonResponse({"detail": "Method not allowed"}, status=405)
 
     try:
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT id, status, png_url, pdf_url, custom_layout, headline,
-                       article_content, is_posted, is_public, mp4_url
-                FROM clippings
-                WHERE id = %s
-                LIMIT 1
-            """, [clipping_id])
-            row = cursor.fetchone()
+        def _fetch_status():
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT id, status, png_url, pdf_url, custom_layout, headline,
+                           article_content, is_posted, is_public, mp4_url
+                    FROM clippings
+                    WHERE id = %s
+                    LIMIT 1
+                """, [clipping_id])
+                return cursor.fetchone()
+        row = _run_db_with_retry(_fetch_status, attempts=3, delay=0.3)
 
         if not row:
             return JsonResponse({"detail": "Clipping not found"}, status=404)
