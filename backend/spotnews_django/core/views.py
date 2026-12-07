@@ -66,42 +66,12 @@ import json
 import time
 from django.db import connection
 from django.views.decorators.csrf import csrf_exempt
+from .jwt_auth import check_jwt, authenticate_jwt
 
-def check_jwt(request):
-    auth_header = request.headers.get("Authorization")
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return False, JsonResponse({"detail": "Missing Authorization header"}, status=401)
-    
-    token = auth_header.split(" ")[1]
-    try:
-        parts = token.split(".")
-        if len(parts) != 3:
-            return False, JsonResponse({"detail": "Invalid token format"}, status=401)
-        
-        payload_b64 = parts[1]
-        payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-        payload_json = base64.urlsafe_b64decode(payload_b64).decode('utf-8')
-        payload = json.loads(payload_json)
-        
-        email = payload.get("email") or ""
-        if email in ["mohithroyal16450@gmail.com", "baba.journilist@gmail.com"]:
-            return True, None
-
-        if payload.get("role") in ["anon", "service_role", "superadmin", "admin"]:
-            return True, None
-
-        exp = payload.get("exp", 0)
-        if exp and exp < (time.time() - 30 * 86400):
-            return False, JsonResponse({"detail": "Token has expired"}, status=401)
-            
-        return True, None
-    except Exception as e:
-        print(f"JWT Decode Error: {e}")
-        return False, JsonResponse({"detail": "Invalid token"}, status=401)
 
 @csrf_exempt
 def admin_stats(request):
-    is_valid, error_response = check_jwt(request)
+    is_valid, error_response = check_jwt(request, require_admin=True)
     if not is_valid:
         return error_response
 
@@ -145,7 +115,7 @@ def admin_stats(request):
 
 @csrf_exempt
 def admin_auth_users(request):
-    is_valid, error_response = check_jwt(request)
+    is_valid, error_response = check_jwt(request, require_admin=True)
     if not is_valid:
         return error_response
 

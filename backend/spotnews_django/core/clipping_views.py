@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from django.http import JsonResponse
 from django.db import connection, OperationalError, InterfaceError, close_old_connections
 from django.views.decorators.csrf import csrf_exempt
-from .views import check_jwt
+from .jwt_auth import check_jwt, authenticate_jwt
 
 
 
@@ -1157,55 +1157,23 @@ def create_clipping(request):
 
     """
 
-    is_valid, error_response = check_jwt(request)
-
-    if not is_valid:
-
+    is_valid, payload, error_response = authenticate_jwt(request)
+    if not is_valid or not payload:
         return error_response
 
-
-
     if request.method != 'POST':
-
         return JsonResponse({"detail": "Method not allowed"}, status=405)
 
-        
-
     try:
-
         data = json.loads(request.body)
 
-        
-
         # Extract fields
-
         headline = data.get("headline", "")
-
         article_content = data.get("article_content") or data.get("content") or headline or "తాజా వార్తా కథనం"
-
         template_id = data.get("template_id", "classic")
-
         language = data.get("language", "te")
 
-        
-
-        # Extract JWT user_id from token manually since check_jwt doesn't return it
-
-        # Assuming you'll decode it properly, using a placeholder for now
-
-        auth_header = request.headers.get("Authorization")
-
-        token = auth_header.split(" ")[1]
-
-        parts = token.split(".")
-
-        import base64
-
-        payload_b64 = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
-
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode('utf-8'))
-
-        user_id = payload.get("sub")
+        user_id = payload.get("sub") or payload.get("user_id")
 
         
 
@@ -1326,37 +1294,15 @@ def list_clippings(request):
 
     """
 
-    is_valid, error_response = check_jwt(request)
-
-    if not is_valid:
-
+    is_valid, payload, error_response = authenticate_jwt(request)
+    if not is_valid or not payload:
         return error_response
 
-        
-
     if request.method != 'GET':
-
         return JsonResponse({"detail": "Method not allowed"}, status=405)
 
-        
-
     try:
-
-        # Extract JWT user_id
-
-        auth_header = request.headers.get("Authorization")
-
-        token = auth_header.split(" ")[1]
-
-        parts = token.split(".")
-
-        import base64
-
-        payload_b64 = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
-
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode('utf-8'))
-
-        user_id = payload.get("sub")
+        user_id = payload.get("sub") or payload.get("user_id")
 
         
 
