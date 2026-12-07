@@ -66,13 +66,12 @@ import json
 import threading
 import time
 import uuid
-from django.db import connection
+from django.db import connection, close_old_connections
 from django.views.decorators.csrf import csrf_exempt
 from .jwt_auth import check_jwt, authenticate_jwt
 
+_REPORTER_STATS_LOCK = threading.Lock()
 _REPORTER_STATS_CACHE = {}
-_REPORTER_STATS_CACHE_LOCK = threading.Lock()
-_REPORTER_STATS_TTL_SECONDS = 30.0
 
 
 @csrf_exempt
@@ -650,9 +649,9 @@ def reporter_follow_view(request):
 def reporter_stats_view(request, reporter_id):
     rep_key = str(reporter_id).strip()
     now_ts = time.time()
-    with _REPORTER_STATS_CACHE_LOCK:
+    with _REPORTER_STATS_LOCK:
         cached = _REPORTER_STATS_CACHE.get(rep_key)
-        if cached and (now_ts - cached[0]) < _REPORTER_STATS_TTL_SECONDS:
+        if cached and (now_ts - cached[0]) < 20.0:
             return JsonResponse(cached[1])
 
     is_uuid = False
@@ -663,6 +662,7 @@ def reporter_stats_view(request, reporter_id):
         is_uuid = False
 
     try:
+        close_old_connections()
         with connection.cursor() as cursor:
             cursor.execute('''
                 SELECT COUNT(*) FROM public.reporter_follows
@@ -679,7 +679,7 @@ def reporter_stats_view(request, reporter_id):
                         COALESCE(SUM(comments_count), 0),
                         COALESCE(SUM(shares_count), 0)
                     FROM public.clippings
-                    WHERE user_id = %s
+                    WHERE user_id = %s::uuid
                       AND is_posted = true
                       AND status != 'rejected';
                 ''', [rep_key])
@@ -691,10 +691,10 @@ def reporter_stats_view(request, reporter_id):
                         COALESCE(SUM(comments_count), 0),
                         COALESCE(SUM(shares_count), 0)
                     FROM public.clippings
-                    WHERE (custom_layout->>'reporter_name' = %s OR custom_layout->>'reporterName' = %s)
+                    WHERE custom_layout->>'reporterName' = %s
                       AND is_posted = true
                       AND status != 'rejected';
-                ''', [rep_key, rep_key])
+                ''', [rep_key])
             stats_row = cursor.fetchone()
             views = stats_row[0] if stats_row else 0
             likes = stats_row[1] if stats_row else 0
@@ -710,12 +710,16 @@ def reporter_stats_view(request, reporter_id):
             "total_comments": comments,
             "total_shares": shares,
         }
-        with _REPORTER_STATS_CACHE_LOCK:
-            if len(_REPORTER_STATS_CACHE) > 2000:
+        with _REPORTER_STATS_LOCK:
+            if len(_REPORTER_STATS_CACHE) > 500:
                 _REPORTER_STATS_CACHE.clear()
             _REPORTER_STATS_CACHE[rep_key] = (now_ts, payload)
         return JsonResponse(payload)
     except Exception as e:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
         return JsonResponse({
             "status": "ok",
             "reporter_id": rep_key,

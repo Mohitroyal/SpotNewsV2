@@ -152,16 +152,13 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             @sync_to_async
             def update_stage(stage_msg, progress):
                 try:
+                    patch = json.dumps({"stage": stage_msg, "progress": progress})
                     def _do_stage():
                         with connection.cursor() as cursor:
-                            cursor.execute("SELECT custom_layout FROM clippings WHERE id = %s", [clipping_id])
-                            row = cursor.fetchone()
-                            cl = {}
-                            if row and row[0]:
-                                cl = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-                            cl['stage'] = stage_msg
-                            cl['progress'] = progress
-                            cursor.execute("UPDATE clippings SET custom_layout = %s::jsonb WHERE id = %s", [json.dumps(cl), clipping_id])
+                            cursor.execute(
+                                "UPDATE clippings SET custom_layout = COALESCE(custom_layout, '{}'::jsonb) || %s::jsonb WHERE id = %s",
+                                [patch, clipping_id],
+                            )
                             if not connection.in_atomic_block:
                                 connection.commit()
                     _run_db_with_retry(_do_stage, attempts=3, delay=0.3)
@@ -1085,7 +1082,13 @@ def _ensure_public_user_exists(cursor, user_id):
     """Guarantee a public.users row exists for user_id so clippings_user_id_fkey never fails."""
     if not user_id:
         return
-    cursor.execute("SELECT 1 FROM public.users WHERE id::text = %s LIMIT 1", [str(user_id)])
+    uid_str = str(user_id).strip()
+    try:
+        uuid.UUID(uid_str)
+    except Exception:
+        return
+
+    cursor.execute("SELECT 1 FROM public.users WHERE id = %s::uuid LIMIT 1", [uid_str])
     if cursor.fetchone():
         return
 
@@ -1097,8 +1100,8 @@ def _ensure_public_user_exists(cursor, user_id):
 
     try:
         cursor.execute(
-            "SELECT email, phone, raw_user_meta_data FROM auth.users WHERE id::text = %s LIMIT 1",
-            [str(user_id)],
+            "SELECT email, phone, raw_user_meta_data FROM auth.users WHERE id = %s::uuid LIMIT 1",
+            [uid_str],
         )
         arow = cursor.fetchone()
         if arow:
@@ -1111,8 +1114,8 @@ def _ensure_public_user_exists(cursor, user_id):
 
     try:
         cursor.execute(
-            "SELECT email, full_name, plan, role, phone, phone_number FROM profiles WHERE id::text = %s LIMIT 1",
-            [str(user_id)],
+            "SELECT email, full_name, plan, role, phone, phone_number FROM profiles WHERE id = %s::uuid LIMIT 1",
+            [uid_str],
         )
         prow = cursor.fetchone()
         if prow:
@@ -1124,10 +1127,10 @@ def _ensure_public_user_exists(cursor, user_id):
     except Exception:
         pass
 
-    safe_email = email or f"{user_id}@user.local"
+    safe_email = email or f"{uid_str}@user.local"
     cursor.execute("SELECT 1 FROM public.users WHERE LOWER(email) = LOWER(%s) LIMIT 1", [safe_email])
     if cursor.fetchone():
-        safe_email = f"{user_id}+dup@user.local"
+        safe_email = f"{uid_str}+dup@user.local"
 
     safe_phone = phone
     if safe_phone:
@@ -1141,7 +1144,7 @@ def _ensure_public_user_exists(cursor, user_id):
         VALUES (%s::uuid, %s, %s, %s, 10, %s, true, %s::uuid, %s)
         ON CONFLICT (id) DO NOTHING
         """,
-        [str(user_id), safe_email, full_name, plan, is_admin, str(user_id), safe_phone],
+        [uid_str, safe_email, full_name, plan, is_admin, uid_str, safe_phone],
     )
 
 
@@ -1521,8 +1524,14 @@ def get_clipping_status(request, clipping_id):
         def _fetch_status():
             with connection.cursor() as cursor:
                 cursor.execute("""
-                    SELECT id, status, png_url, pdf_url, custom_layout, headline,
-                           article_content, is_posted, is_public, mp4_url
+                    SELECT id, status, png_url, pdf_url,
+                           custom_layout->>'stage',
+                           custom_layout->>'progress',
+                           custom_layout->>'error',
+                           custom_layout->>'png_url',
+                           custom_layout->>'pdf_url',
+                           custom_layout->>'mp4_url',
+                           headline, is_posted, is_public, mp4_url
                     FROM clippings
                     WHERE id = %s
                     LIMIT 1
@@ -1533,32 +1542,44 @@ def get_clipping_status(request, clipping_id):
         if not row:
             return JsonResponse({"detail": "Clipping not found"}, status=404)
 
-        raw_id, raw_status, png_url, pdf_url, custom_layout, headline, article_content, is_posted, is_public, mp4_url = row
+        (
+            raw_id, raw_status, png_url, pdf_url,
+            cl_stage, cl_progress_raw, cl_error, cl_png_url, cl_pdf_url, cl_mp4_url,
+            headline, is_posted, is_public, mp4_url,
+        ) = row
 
-        if isinstance(custom_layout, str):
-            try:
-                custom_layout = json.loads(custom_layout)
-            except Exception:
-                custom_layout = {}
-        elif not isinstance(custom_layout, dict):
-            custom_layout = {}
+        try:
+            cl_progress = int(float(cl_progress_raw)) if cl_progress_raw is not None else None
+        except Exception:
+            cl_progress = None
+
+        custom_layout = {
+            k: v for k, v in {
+                "stage": cl_stage,
+                "progress": cl_progress,
+                "error": cl_error,
+                "png_url": cl_png_url,
+                "pdf_url": cl_pdf_url,
+                "mp4_url": cl_mp4_url,
+            }.items() if v is not None
+        }
 
         has_png = bool(png_url and str(png_url).strip())
-        is_failed = (raw_status == "failed") or bool(custom_layout.get("error"))
+        is_failed = (raw_status == "failed") or bool(cl_error)
 
         # Crucial: generation is ONLY completed if png_url actually exists!
         if is_failed:
             gen_status = "failed"
-            progress = custom_layout.get("progress", 0)
-            stage = custom_layout.get("stage", "Generation Failed")
+            progress = cl_progress if cl_progress is not None else 0
+            stage = cl_stage or "Generation Failed"
         elif has_png:
             gen_status = "completed"
             progress = 100
             stage = "Generation Completed"
         else:
             gen_status = "processing"
-            progress = custom_layout.get("progress", 15)
-            stage = custom_layout.get("stage", "Processing newspaper layout")
+            progress = cl_progress if cl_progress is not None else 15
+            stage = cl_stage or "Processing newspaper layout"
 
         # Map moderation status safely
         approval_status = "approved" if raw_status == "approved" else (
