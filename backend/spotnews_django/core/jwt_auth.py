@@ -162,15 +162,30 @@ def decode_and_verify_jwt(token: str) -> Dict[str, Any]:
 
     unverified = jwt.decode(token, options={"verify_signature": False})
     supa_secret = _get_supabase_jwt_secret()
+    env_django_secret = (os.getenv("SECRET_KEY") or "").strip()
+    has_valid_django_secret = bool(
+        env_django_secret and env_django_secret != _DEFAULT_INSECURE_DJANGO_KEY
+    )
 
     if supa_secret:
-        return jwt.decode(
-            token,
-            supa_secret,
-            algorithms=["HS256"],
-            options={"verify_aud": False, "require": ["exp"]},
-            leeway=30,
-        )
+        try:
+            return jwt.decode(
+                token,
+                supa_secret,
+                algorithms=["HS256"],
+                options={"verify_aud": False, "require": ["exp"]},
+                leeway=30,
+            )
+        except jwt.InvalidSignatureError:
+            if not _is_supabase_issued_claims(unverified) and has_valid_django_secret:
+                return jwt.decode(
+                    token,
+                    env_django_secret,
+                    algorithms=["HS256"],
+                    options={"verify_aud": False, "require": ["exp"]},
+                    leeway=30,
+                )
+            raise
 
     # No SUPABASE_JWT_SECRET in env/config: fail closed for untrusted keys.
     # 1) Supabase user access tokens can still verify directly against GoTrue /auth/v1/user.
@@ -180,8 +195,7 @@ def decode_and_verify_jwt(token: str) -> Dict[str, Any]:
         raise jwt.InvalidTokenError("SUPABASE_JWT_SECRET is not configured")
 
     # 2) Internal OTP tokens (otp/views.py) fall back to SECRET_KEY only when explicitly configured.
-    env_django_secret = (os.getenv("SECRET_KEY") or "").strip()
-    if env_django_secret and env_django_secret != _DEFAULT_INSECURE_DJANGO_KEY:
+    if has_valid_django_secret:
         return jwt.decode(
             token,
             env_django_secret,

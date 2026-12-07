@@ -46,7 +46,7 @@ class MSG91Service:
         )
 
         try:
-            with httpx.Client(timeout=12.0) as client:
+            with httpx.Client(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
                 response = client.post(cls.API_URL, json=payload, headers=headers)
 
             print(f"[MSG91] Response status={response.status_code} body={response.text[:300]}", flush=True)

@@ -6,13 +6,15 @@ import time
 import base64
 import hashlib
 import random
+from urllib.parse import urlparse
+import httpx
 import django.utils.timezone
 from django.conf import settings
 from django.db import connection, OperationalError, InterfaceError, close_old_connections
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth import login, logout
-from django.contrib.auth.hashers import make_password, check_password
+from django.contrib.auth.hashers import check_password
 from django.utils.timezone import now
 from accounts.models import User
 from .models import OTPVerification, SMSDelivery
@@ -22,7 +24,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def _run_otp_db_with_retry(fn, attempts=3, delay=0.4):
+def _run_otp_db_with_retry(fn, attempts=3, delay=0.35):
     last_err = None
     for attempt in range(attempts):
         try:
@@ -32,7 +34,15 @@ def _run_otp_db_with_retry(fn, attempts=3, delay=0.4):
             last_err = err
             msg = str(err or "").lower()
             transient = isinstance(err, (OperationalError, InterfaceError)) or any(
-                k in msg for k in ("eauthquery", "auth_query", "connection to server", "timeout expired", "closed")
+                k in msg for k in (
+                    "eauthquery",
+                    "auth_query",
+                    "connection to server",
+                    "server closed the connection",
+                    "timeout expired",
+                    "ssl syscall",
+                    "closed",
+                )
             )
             try:
                 connection.close()
@@ -42,6 +52,43 @@ def _run_otp_db_with_retry(fn, attempts=3, delay=0.4):
                 raise
             time.sleep(delay * (attempt + 1))
     raise last_err
+
+
+def _hash_otp(otp_val: str) -> str:
+    """Fast salted HMAC-SHA256 for short-lived 6-digit OTPs (avoids 1.5M-iter PBKDF2 GIL stall)."""
+    salt = uuid.uuid4().hex[:16]
+    key = (settings.SECRET_KEY or "spotnews-otp-secret").encode("utf-8")
+    digest = hmac.new(key, f"{salt}:{otp_val}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"hmac_sha256${salt}${digest}"
+
+
+def _verify_otp_hash(otp_val: str, stored_hash: str) -> bool:
+    if not otp_val or not stored_hash:
+        return False
+    if stored_hash.startswith("hmac_sha256$"):
+        parts = stored_hash.split("$", 2)
+        if len(parts) != 3:
+            return False
+        _, salt, expected_digest = parts
+        key = (settings.SECRET_KEY or "spotnews-otp-secret").encode("utf-8")
+        actual_digest = hmac.new(key, f"{salt}:{otp_val}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(actual_digest, expected_digest)
+    return check_password(otp_val, stored_hash)
+
+
+def _request_needs_django_session(request, data: dict) -> bool:
+    """Only write Django session cookies when called from the legacy /auth/ HTML template flow."""
+    if data.get("use_session") is True:
+        return True
+    referer = (request.META.get("HTTP_REFERER") or "").strip()
+    if referer:
+        try:
+            parsed = urlparse(referer)
+            if parsed.path.startswith("/auth/") or parsed.path.startswith("/dashboard/"):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 SUPER_ADMIN_PHONES = ("9346843889", "7668886666")
@@ -71,47 +118,39 @@ def is_valid_indian_mobile(normalized: str) -> bool:
 def _is_registered_reporter_phone(clean_digits: str) -> bool:
     if any(clean_digits.endswith(p) for p in SUPER_ADMIN_PHONES):
         return True
-    try:
+    email_91 = f"91{clean_digits}@phone.user"
+    email_10 = f"{clean_digits}@phone.user"
+
+    def _query():
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT status, payment_id FROM public.reporter_applications
-                WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
-                ORDER BY created_at DESC
-                LIMIT 5
+                SELECT (
+                    EXISTS (
+                        SELECT 1 FROM public.reporter_applications
+                        WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s
+                          AND (LOWER(TRIM(COALESCE(status, ''))) <> 'rejected' OR payment_id IS NOT NULL)
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM public.profiles
+                        WHERE RIGHT(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s
+                           OR RIGHT(regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g'), 10) = %s
+                           OR LOWER(email) IN (LOWER(%s), LOWER(%s))
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM public.payments
+                        WHERE (status = 'success' OR payment_status = 'captured')
+                          AND notes::text LIKE %s
+                    )
+                )
                 """,
-                [f"%{clean_digits}"],
+                [clean_digits, clean_digits, clean_digits, email_91, email_10, f"%{clean_digits}%"],
             )
-            apps = cursor.fetchall()
-            if any(str(r[0] or '').lower().strip() != 'rejected' or bool(r[1]) for r in apps):
-                return True
+            row = cursor.fetchone()
+            return bool(row and row[0])
 
-            cursor.execute(
-                """
-                SELECT role, plan FROM public.profiles
-                WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
-                   OR regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') LIKE %s
-                   OR email LIKE %s
-                LIMIT 5
-                """,
-                [f"%{clean_digits}", f"%{clean_digits}", f"%{clean_digits}%"],
-            )
-            profs = cursor.fetchall()
-            if profs:
-                return True
-
-            cursor.execute(
-                """
-                SELECT id FROM public.payments
-                WHERE (status = 'success' OR payment_status = 'captured')
-                  AND notes::text LIKE %s
-                LIMIT 1
-                """,
-                [f"%{clean_digits}%"],
-            )
-            if cursor.fetchone():
-                return True
-        return False
+    try:
+        return _run_otp_db_with_retry(_query)
     except Exception as e:
         logger.warning(f"[OTP] Registered reporter check warning: {e}")
         return True
@@ -120,7 +159,14 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
 
 def _build_jwt_token(user_uuid: str, e164_phone: str, email: str, role: str) -> str:
-    secret = (os.getenv("SUPABASE_JWT_SECRET") or settings.SECRET_KEY or "spotnews-secret").encode("utf-8")
+    from core.jwt_auth import _get_supabase_jwt_secret
+    secret_str = (
+        _get_supabase_jwt_secret()
+        or os.getenv("SECRET_KEY")
+        or settings.SECRET_KEY
+        or "spotnews-secret"
+    )
+    secret = secret_str.encode("utf-8")
     now_ts = int(time.time())
     header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
     payload = _b64url(json.dumps({
@@ -145,85 +191,135 @@ def _resolve_or_create_supabase_user(
     reg_name: str,
 ):
     phone_email = f"{mobile}@phone.user"
+    alt_phone_email = f"{clean_digits}@phone.user"
     resolved_uuid = None
     user_email = phone_email
     user_name = "Super Admin" if is_super_admin else (reg_name or f"Reporter {clean_digits[-4:]}")
     user_role = "superadmin" if is_super_admin else "user"
+    db_lookup_failed = False
 
-    try:
+    def _lookup_existing():
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id::text, email, full_name, role
-                FROM public.profiles
-                WHERE LOWER(email) = LOWER(%s)
-                   OR regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
-                   OR regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') LIKE %s
-                   OR regexp_replace(COALESCE(email, ''), '\\D', '', 'g') LIKE %s
-                ORDER BY
-                  CASE WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin') THEN 0
-                       WHEN LOWER(COALESCE(role, '')) = 'reporter' THEN 1
-                       ELSE 2 END,
-                  CASE WHEN LOWER(email) = LOWER(%s) THEN 0 ELSE 1 END,
-                  created_at ASC
-                LIMIT 1
+                WITH prof AS (
+                    SELECT id::text AS id, email, full_name, role
+                    FROM public.profiles
+                    WHERE LOWER(email) IN (LOWER(%s), LOWER(%s))
+                       OR RIGHT(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s
+                       OR RIGHT(regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g'), 10) = %s
+                    ORDER BY
+                      CASE WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin') THEN 0
+                           WHEN LOWER(COALESCE(role, '')) = 'reporter' THEN 1
+                           ELSE 2 END,
+                      CASE WHEN LOWER(email) = LOWER(%s) THEN 0 ELSE 1 END,
+                      created_at ASC
+                    LIMIT 1
+                ),
+                usr AS (
+                    SELECT id::text AS id, email, full_name
+                    FROM public.users
+                    WHERE phone_number IN (%s, %s, %s)
+                       OR LOWER(email) IN (LOWER(%s), LOWER(%s))
+                    LIMIT 1
+                ),
+                auth_usr AS (
+                    SELECT id::text AS id, email
+                    FROM auth.users
+                    WHERE phone IN (%s, %s, %s)
+                       OR LOWER(email) IN (LOWER(%s), LOWER(%s))
+                    LIMIT 1
+                ),
+                rep_app AS (
+                    SELECT EXISTS (
+                        SELECT 1 FROM public.reporter_applications
+                        WHERE (
+                            RIGHT(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s
+                            OR LOWER(COALESCE(email, '')) IN (
+                                LOWER(%s),
+                                LOWER(%s),
+                                LOWER(COALESCE((SELECT email FROM prof), ''))
+                            )
+                        )
+                        AND LOWER(TRIM(COALESCE(status, ''))) IN ('approved', 'active')
+                    ) AS is_approved
+                )
+                SELECT
+                    (SELECT id FROM prof),
+                    (SELECT email FROM prof),
+                    (SELECT full_name FROM prof),
+                    (SELECT role FROM prof),
+                    (SELECT id FROM usr),
+                    (SELECT email FROM usr),
+                    (SELECT full_name FROM usr),
+                    (SELECT id FROM auth_usr),
+                    (SELECT email FROM auth_usr),
+                    (SELECT is_approved FROM rep_app)
                 """,
                 [
                     phone_email,
-                    f"%{clean_digits}",
-                    f"%{clean_digits}",
-                    f"%{clean_digits}%",
+                    alt_phone_email,
+                    clean_digits,
+                    clean_digits,
                     phone_email,
+                    clean_digits,
+                    e164_phone,
+                    mobile,
+                    phone_email,
+                    alt_phone_email,
+                    clean_digits,
+                    e164_phone,
+                    mobile,
+                    phone_email,
+                    alt_phone_email,
+                    clean_digits,
+                    phone_email,
+                    alt_phone_email,
                 ],
             )
-            row = cursor.fetchone()
-            if row:
-                resolved_uuid = str(row[0])
-                user_email = row[1] or phone_email
-                if row[2] and not (is_register and reg_name):
-                    user_name = row[2]
-                db_role = str(row[3] or '').lower().strip()
+            return cursor.fetchone()
+
+    try:
+        row = _run_otp_db_with_retry(_lookup_existing)
+        if row:
+            (
+                prof_id,
+                prof_email,
+                prof_name,
+                prof_role,
+                usr_id,
+                usr_email,
+                usr_name,
+                auth_id,
+                auth_email,
+                is_approved_app,
+            ) = row
+
+            if prof_id:
+                resolved_uuid = str(prof_id)
+                user_email = prof_email or phone_email
+                if prof_name and not (is_register and reg_name):
+                    user_name = prof_name
+                db_role = str(prof_role or '').lower().strip()
                 if is_super_admin and db_role not in ('admin', 'superadmin'):
                     user_role = 'superadmin'
                 elif db_role:
                     user_role = db_role
+            elif usr_id:
+                resolved_uuid = str(usr_id)
+                user_email = usr_email or phone_email
+                if usr_name and not (is_register and reg_name):
+                    user_name = usr_name
+            elif auth_id:
+                resolved_uuid = str(auth_id)
+                user_email = auth_email or phone_email
 
-            if not resolved_uuid:
-                cursor.execute(
-                    """
-                    SELECT id::text, email, full_name
-                    FROM public.users
-                    WHERE phone_number IN (%s, %s, %s) OR LOWER(email) = LOWER(%s)
-                    LIMIT 1
-                    """,
-                    [clean_digits, e164_phone, mobile, phone_email],
-                )
-                urow = cursor.fetchone()
-                if urow:
-                    resolved_uuid = str(urow[0])
-                    user_email = urow[1] or phone_email
-                    if urow[2] and not (is_register and reg_name):
-                        user_name = urow[2]
-
-            # Check reporter_applications if role is still 'user'
-            if not is_super_admin and user_role == 'user':
-                cursor.execute(
-                    """
-                    SELECT status FROM public.reporter_applications
-                    WHERE regexp_replace(COALESCE(phone, ''), '\\D', '', 'g') LIKE %s
-                       OR (LOWER(COALESCE(email, '')) = LOWER(%s))
-                    ORDER BY created_at DESC
-                    LIMIT 3
-                    """,
-                    [f"%{clean_digits}", user_email],
-                )
-                app_rows = cursor.fetchall()
-                if any(str(a[0] or '').lower().strip() in ('approved', 'active') for a in app_rows):
-                    user_role = 'reporter'
-                    # Heal profiles table if it still says 'user' so cold launch syncs keep reporter role
-                    if resolved_uuid:
-                        try:
-                            cursor.execute(
+            if not is_super_admin and user_role == 'user' and is_approved_app:
+                user_role = 'reporter'
+                if prof_id:
+                    def _heal_profile_role():
+                        with connection.cursor() as cur:
+                            cur.execute(
                                 """
                                 UPDATE public.profiles
                                 SET role = 'reporter',
@@ -232,46 +328,67 @@ def _resolve_or_create_supabase_user(
                                 """,
                                 [resolved_uuid],
                             )
-                        except Exception:
-                            pass
+
+                    try:
+                        _run_otp_db_with_retry(_heal_profile_role)
+                    except Exception:
+                        pass
     except Exception as e:
+        db_lookup_failed = True
         logger.warning(f"[OTP] Supabase profile lookup error: {e}")
 
-    # Create Supabase auth/profile user if none existed yet
-    if not resolved_uuid:
+    # Create Supabase auth/profile user ONLY if none existed (and lookup didn't fail transiently)
+    if not resolved_uuid and not db_lookup_failed:
         resolved_uuid = str(uuid.uuid4())
-        service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
-        if service_key and len(service_key) > 40:
+        service_key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+        supa_url = (getattr(settings, "SUPABASE_URL", "") or os.getenv("SUPABASE_URL") or "").rstrip("/")
+        if supa_url and service_key and len(service_key) > 40:
             try:
-                from supabase import create_client
-                sb = create_client(settings.SUPABASE_URL, service_key)
-                res = sb.auth.admin.create_user({
-                    "id": resolved_uuid,
-                    "phone": e164_phone,
-                    "phone_confirm": True,
-                    "email": user_email,
-                    "email_confirm": True,
-                    "user_metadata": {
-                        "full_name": user_name,
-                        "name": user_name,
-                        "phone_number": e164_phone,
-                        "phone": e164_phone,
-                    },
-                    "app_metadata": {"provider": "phone", "providers": ["phone"]},
-                })
-                if getattr(res, "user", None) and getattr(res.user, "id", None):
-                    resolved_uuid = str(res.user.id)
-                sb.from_("profiles").upsert({
-                    "id": resolved_uuid,
-                    "email": user_email,
-                    "full_name": user_name,
-                    "phone_number": e164_phone,
-                    "role": user_role,
-                    "plan": "admin" if is_super_admin else "free",
-                    "last_sign_in_at": now().isoformat(),
-                }, on_conflict="id").execute()
+                headers = {
+                    "apikey": service_key,
+                    "Authorization": f"Bearer {service_key}",
+                    "Content-Type": "application/json",
+                }
+                with httpx.Client(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
+                    auth_resp = client.post(
+                        f"{supa_url}/auth/v1/admin/users",
+                        headers=headers,
+                        json={
+                            "id": resolved_uuid,
+                            "phone": e164_phone,
+                            "phone_confirm": True,
+                            "email": user_email,
+                            "email_confirm": True,
+                            "user_metadata": {
+                                "full_name": user_name,
+                                "name": user_name,
+                                "phone_number": e164_phone,
+                                "phone": e164_phone,
+                            },
+                            "app_metadata": {"provider": "phone", "providers": ["phone"]},
+                        },
+                    )
+                    if auth_resp.status_code in (200, 201):
+                        created_id = (auth_resp.json() or {}).get("id")
+                        if created_id:
+                            resolved_uuid = str(created_id)
+                    client.post(
+                        f"{supa_url}/rest/v1/profiles?on_conflict=id",
+                        headers={**headers, "Prefer": "resolution=merge-duplicates,return=minimal"},
+                        json={
+                            "id": resolved_uuid,
+                            "email": user_email,
+                            "full_name": user_name,
+                            "phone_number": e164_phone,
+                            "role": user_role,
+                            "plan": "admin" if is_super_admin else "free",
+                            "last_sign_in_at": now().isoformat(),
+                        },
+                    )
             except Exception as sb_err:
                 logger.warning(f"[OTP] Supabase admin user creation note: {sb_err}")
+    elif not resolved_uuid:
+        resolved_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"spotnews-phone:{mobile}"))
 
     return resolved_uuid, user_email, user_role, user_name
 
@@ -311,7 +428,7 @@ def send_otp_api(request):
             return JsonResponse({"success": False, "message": "Too many requests. Please wait a few minutes."}, status=429)
 
         otp_val = str(random.randint(100000, 999999))
-        otp_hash = make_password(otp_val)
+        otp_hash = _hash_otp(otp_val)
 
         msg_resp = MSG91Service.send_otp(normalized, otp_val)
 
@@ -353,48 +470,52 @@ def verify_otp_api(request):
         is_super_admin = any(clean_digits.endswith(p) for p in SUPER_ADMIN_PHONES)
         is_master_otp = is_super_admin and otp_val == "000000"
 
-        otp_record = _run_otp_db_with_retry(
-            lambda: OTPVerification.objects.filter(
-                mobile=mobile, status='PENDING'
-            ).order_by('-created_at').first()
-        )
-        
-        if not otp_record and not is_master_otp:
-            return JsonResponse({"success": False, "message": "No pending OTP found. Please request a new OTP."}, status=400)
-            
-        if otp_record and now() > otp_record.expires_at and not is_master_otp:
-            otp_record.status = 'EXPIRED'
-            otp_record.save()
-            return JsonResponse({"success": False, "message": "OTP expired. Please request a new one."}, status=400)
-            
-        if otp_record and otp_record.attempts >= 5 and not is_master_otp:
-            otp_record.status = 'FAILED'
-            otp_record.save()
-            return JsonResponse({"success": False, "message": "Maximum verification attempts exceeded."}, status=400)
-            
-        is_valid_otp = is_master_otp or (otp_record and check_password(otp_val, otp_record.otp_hash))
+        otp_record = None
+        if not is_master_otp:
+            otp_record = _run_otp_db_with_retry(
+                lambda: OTPVerification.objects.filter(
+                    mobile=mobile, status='PENDING'
+                ).order_by('-created_at').first()
+            )
+            if not otp_record:
+                return JsonResponse({"success": False, "message": "No pending OTP found. Please request a new OTP."}, status=400)
+                
+            if now() > otp_record.expires_at:
+                otp_record.status = 'EXPIRED'
+                _run_otp_db_with_retry(lambda: otp_record.save(update_fields=['status']))
+                return JsonResponse({"success": False, "message": "OTP expired. Please request a new one."}, status=400)
+                
+            if otp_record.attempts >= 5:
+                otp_record.status = 'FAILED'
+                _run_otp_db_with_retry(lambda: otp_record.save(update_fields=['status']))
+                return JsonResponse({"success": False, "message": "Maximum verification attempts exceeded."}, status=400)
+
+        is_valid_otp = is_master_otp or (otp_record is not None and _verify_otp_hash(otp_val, otp_record.otp_hash))
 
         if is_valid_otp:
-            if otp_record:
+            if otp_record is not None:
                 otp_record.status = 'VERIFIED'
                 otp_record.verified_at = now()
-                otp_record.save()
+                _run_otp_db_with_retry(lambda: otp_record.save(update_fields=['status', 'verified_at']))
             
             django_user = None
-            try:
-                django_user, created = User.objects.get_or_create(mobile=mobile)
-                if created:
-                    django_user.username = mobile
-                    django_user.role = 'SUPER_ADMIN' if is_super_admin else 'REPORTER'
-                    if reg_name:
-                        django_user.name = reg_name
-                    django_user.save()
-                elif is_super_admin and django_user.role != 'SUPER_ADMIN':
-                    django_user.role = 'SUPER_ADMIN'
-                    django_user.save()
-                login(request, django_user)
-            except Exception as dj_err:
-                logger.warning(f"[OTP] Django user sync warning: {dj_err}")
+            if _request_needs_django_session(request, data):
+                try:
+                    django_user, created = _run_otp_db_with_retry(
+                        lambda: User.objects.get_or_create(mobile=mobile)
+                    )
+                    if created:
+                        django_user.username = mobile
+                        django_user.role = 'SUPER_ADMIN' if is_super_admin else 'REPORTER'
+                        if reg_name:
+                            django_user.name = reg_name
+                        _run_otp_db_with_retry(lambda: django_user.save())
+                    elif is_super_admin and django_user.role != 'SUPER_ADMIN':
+                        django_user.role = 'SUPER_ADMIN'
+                        _run_otp_db_with_retry(lambda: django_user.save(update_fields=['role', 'updated_at']))
+                    login(request, django_user)
+                except Exception as dj_err:
+                    logger.warning(f"[OTP] Django user sync warning: {dj_err}")
 
             resolved_uuid, user_email, user_role, user_display_name = _resolve_or_create_supabase_user(
                 clean_digits=clean_digits,
@@ -426,9 +547,9 @@ def verify_otp_api(request):
                 "redirect": "/dashboard/"
             })
         else:
-            if otp_record:
+            if otp_record is not None:
                 otp_record.attempts += 1
-                otp_record.save()
+                _run_otp_db_with_retry(lambda: otp_record.save(update_fields=['attempts']))
             return JsonResponse({"success": False, "message": "Invalid OTP"}, status=400)
             
     except Exception as e:
