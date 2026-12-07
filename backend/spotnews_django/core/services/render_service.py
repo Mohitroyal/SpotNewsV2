@@ -507,9 +507,23 @@ class RenderService:
 
 
 
-        if not valid_imgs:
+        video_url = data.get("video_url") or data.get("videoUrl")
 
-            video_url = data.get("video_url") or data.get("videoUrl")
+        if not valid_imgs and video_url:
+            try:
+                import subprocess, base64
+                from imageio_ffmpeg import get_ffmpeg_exe
+                ffmpeg_exe = get_ffmpeg_exe()
+                cmd = [
+                    ffmpeg_exe, "-ss", "00:00:00", "-i", video_url,
+                    "-vframes", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                if proc.returncode == 0 and proc.stdout:
+                    b64 = base64.b64encode(proc.stdout).decode('utf-8')
+                    valid_imgs = [f"data:image/jpeg;base64,{b64}"]
+            except Exception as e:
+                print(f"[BACKGROUND ERROR] Failed to extract video thumbnail: {e}")
 
         if "exact_location" not in data or not data["exact_location"]:
             try:
@@ -530,41 +544,6 @@ class RenderService:
                 data["publication_time"] = now_ist.strftime("%I:%M %p")
             except Exception:
                 pass
-
-            if video_url:
-
-                try:
-
-                    import subprocess, base64
-
-                    from imageio_ffmpeg import get_ffmpeg_exe
-                    try:
-                        from core.services.storage_service import get_cached_video_file
-                        ffmpeg_video_input = get_cached_video_file(video_url) or video_url
-                    except Exception:
-                        ffmpeg_video_input = video_url
-
-                    ffmpeg_exe = get_ffmpeg_exe()
-
-                    cmd = [
-
-                        ffmpeg_exe, "-ss", "00:00:00", "-i", ffmpeg_video_input,
-
-                        "-vframes", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"
-
-                    ]
-
-                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-
-                    if proc.returncode == 0 and proc.stdout:
-
-                        b64 = base64.b64encode(proc.stdout).decode('utf-8')
-
-                        valid_imgs = [f"data:image/jpeg;base64,{b64}"]
-
-                except Exception as e:
-
-                    print(f"[BACKGROUND ERROR] Failed to extract video thumbnail: {e}")
 
 
 

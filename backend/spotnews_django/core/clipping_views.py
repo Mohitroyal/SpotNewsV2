@@ -28,12 +28,7 @@ from .services.grok_service import grok_service
 
 from .services.render_service import render_service
 
-from .services.storage_service import (
-    storage_service,
-    cache_uploaded_image_bytes,
-    cache_uploaded_video_file,
-    get_cached_video_file,
-)
+from .services.storage_service import storage_service, cache_uploaded_image_bytes
 from .location_helper import extract_exact_location, RAW_LOGO_DATA_URI
 
 
@@ -534,35 +529,31 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                 _update_stage_sync("Generating Video (This takes 1-2 minutes)...", 90)
 
-                import urllib.request
-
+                import httpx
                 import subprocess
-
-                import gc
-
                 from PIL import Image
-
-                from imageio_ffmpeg import get_ffmpeg_exe
-
-                
-
-                gc.collect()
-
-
 
                 temp_video = f"temp_{clipping_id}.mp4"
                 temp_mp4 = f"temp_out_{clipping_id}.mp4"
-                cached_local_vid = get_cached_video_file(video_url)
-                if cached_local_vid and os.path.isfile(cached_local_vid):
-                    import shutil
-                    shutil.copy2(cached_local_vid, temp_video)
-                    print(f"[BACKGROUND] Used local cached video for {clipping_id} (0ms network download)")
-                else:
-                    print(f"[BACKGROUND] Downloading video from {video_url}...")
-                    req = urllib.request.Request(video_url, headers={'User-Agent': 'Mozilla/5.0'})
-                    with urllib.request.urlopen(req, timeout=60) as response, open(temp_video, 'wb') as out_file:
-                        import shutil
-                        shutil.copyfileobj(response, out_file)
+                print(f"[BACKGROUND] Downloading video from {video_url}...")
+                dl_ok = False
+                last_dl_err = None
+                for dl_attempt in range(3):
+                    try:
+                        with httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0), follow_redirects=True) as dl_client:
+                            with dl_client.stream("GET", video_url, headers={"User-Agent": "SpotNews-Worker/1.0"}) as resp:
+                                resp.raise_for_status()
+                                with open(temp_video, "wb") as out_file:
+                                    for chunk in resp.iter_bytes(chunk_size=512 * 1024):
+                                        if chunk:
+                                            out_file.write(chunk)
+                        dl_ok = True
+                        break
+                    except Exception as dl_err:
+                        last_dl_err = dl_err
+                        time.sleep(0.5 * (dl_attempt + 1))
+                if not dl_ok:
+                    raise RuntimeError(f"Video download failed: {last_dl_err}")
 
                 
 
@@ -629,10 +620,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                 
 
                 print(f"[BACKGROUND] Running FFmpeg overlay at {x},{y} ({w}x{h}) on {temp_bg_video}")
-
-                ffmpeg_exe = get_ffmpeg_exe()
-
-                gc.collect()
+                ffmpeg_exe = _resolve_ffmpeg_exe()
 
 
 
@@ -723,49 +711,37 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
 
                 cmd = [
-
                     ffmpeg_exe, "-y",
-
-                    "-loop", "1", "-i", temp_bg_video,
-
+                    "-fflags", "+genpts",
+                    "-loop", "1", "-framerate", "24", "-i", temp_bg_video,
                     "-t", "60",
-
                     "-i", temp_video,
-
                 ]
 
                 if has_overlay:
-
                     cmd.extend(["-i", temp_overlay_video])
 
                 cmd.extend([
-
                     "-filter_complex", vf_filter,
-
                     "-map", "[outv]", "-map", "1:a?",
-
                     "-c:v", "libx264",
-                    "-preset", "ultrafast",
+                    "-preset", "veryfast",
                     "-tune", "zerolatency",
                     "-bf", "0",
-                    "-threads", "0",
-                    "-max_muxing_queue_size", "1024",
-                    "-bufsize", "2M",
-                    "-maxrate", "1.8M",
-                    "-crf", "26",
+                    "-threads", "2",
+                    "-max_muxing_queue_size", "2048",
+                    "-bufsize", "4M",
+                    "-maxrate", "2.5M",
+                    "-crf", "25",
                     "-c:a", "aac",
                     "-b:a", "96k",
+                    "-movflags", "+faststart",
                     "-shortest",
                     "-pix_fmt", "yuv420p",
-                    "-movflags", "+faststart",
-                    temp_mp4
-
+                    temp_mp4,
                 ])
 
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
-
-                
-
                 mp4_url = storage_service.upload_file(temp_mp4, f"clippings/{clipping_id}_{timestamp}.mp4", "video/mp4")
 
             except Exception as vid_err:
@@ -1510,13 +1486,47 @@ def upload_image(request):
         return JsonResponse({"detail": str(e)}, status=500)
 
 
+def _resolve_ffmpeg_exe() -> str:
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        return get_ffmpeg_exe()
+    except ImportError:
+        import shutil
+        exe = shutil.which("ffmpeg")
+        if exe:
+            return exe
+        raise RuntimeError("ffmpeg binary not found (install imageio-ffmpeg or ffmpeg)")
+
+
+def _compress_video_under_limit(src_path: str, dst_path: str, max_bytes: int = 46 * 1024 * 1024) -> bool:
+    """Transcode/compress oversized videos with FFmpeg so they stay under Supabase's single-POST cap."""
+    import subprocess
+
+    ffmpeg_exe = _resolve_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-i", src_path,
+        "-vf", "scale='min(1280,iw)':-2",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "27",
+        "-maxrate", "1800k",
+        "-bufsize", "3600k",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p",
+        dst_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+    return proc.returncode == 0 and os.path.isfile(dst_path) and 0 < os.path.getsize(dst_path) <= max_bytes
+
+
 @csrf_exempt
 def upload_video(request):
     """
     POST /api/v1/uploads/video
-    Accepts video uploads up to 200 MB (multipart 'file'/'video' or raw binary body).
-    Automatically fast-compresses videos >45 MB (or non-MP4 formats) with multi-core FFmpeg
-    so they always succeed under Supabase Storage limits and render 4x faster.
+    Upload a video file (up to 200MB). Auto-compresses with FFmpeg if Supabase rejects >50MB with 413.
     """
     is_valid, error_response = check_jwt(request)
     if not is_valid:
@@ -1525,95 +1535,41 @@ def upload_video(request):
     if request.method != 'POST':
         return JsonResponse({"detail": "Method not allowed"}, status=405)
 
-    import subprocess
-    import tempfile
+    upload_file = request.FILES.get('file') or request.FILES.get('video')
+    if not upload_file:
+        return JsonResponse({"detail": "No video file uploaded"}, status=400)
 
-    MAX_VIDEO_BYTES = 200 * 1024 * 1024
-    SUPABASE_SAFE_BYTES = 45 * 1024 * 1024
-    KNOWN_VID_EXTS = {'.mp4', '.mov', '.webm', '.mkv', '.3gp', '.m4v', '.avi'}
+    if upload_file.size > 200 * 1024 * 1024:
+        return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
 
-    upload_obj = request.FILES.get('file') or request.FILES.get('video')
-    raw_in_path = None
-    transcoded_path = None
+    fs = FileSystemStorage()
+    ext = os.path.splitext(upload_file.name)[1].lower() or '.mp4'
+    if ext not in ('.mp4', '.mov', '.webm', '.m4v', '.3gp', '.mkv', '.avi'):
+        ext = '.mp4'
+
+    raw_name = fs.save(f"temp_vid_{uuid.uuid4().hex}{ext}", upload_file)
+    file_path = fs.path(raw_name)
+    compressed_path = f"{file_path}_compressed.mp4"
 
     try:
-        if upload_obj is not None:
-            if upload_obj.size > MAX_VIDEO_BYTES:
-                return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
-            orig_ext = os.path.splitext(upload_obj.name or '')[1].lower()
-            if orig_ext not in KNOWN_VID_EXTS:
-                orig_ext = '.mp4'
-            fd, raw_in_path = tempfile.mkstemp(prefix="up_vid_in_", suffix=orig_ext)
-            with os.fdopen(fd, 'wb') as out_f:
-                for chunk in upload_obj.chunks(1024 * 1024):
-                    out_f.write(chunk)
-        else:
-            content_len = int(request.META.get('CONTENT_LENGTH') or 0)
-            if content_len > MAX_VIDEO_BYTES:
-                return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
-            body_bytes = request.body
-            if not body_bytes:
-                return JsonResponse({"detail": "No video file uploaded"}, status=400)
-            if len(body_bytes) > MAX_VIDEO_BYTES:
-                return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
-            orig_ext = '.mp4'
-            fd, raw_in_path = tempfile.mkstemp(prefix="up_vid_in_", suffix=orig_ext)
-            with os.fdopen(fd, 'wb') as out_f:
-                out_f.write(body_bytes)
+        content_type = upload_file.content_type or 'video/mp4'
+        dest_path = f"videos/{uuid.uuid4().hex}{ext}"
 
-        in_size = os.path.getsize(raw_in_path)
-        if in_size == 0:
-            return JsonResponse({"detail": "Uploaded video file is empty"}, status=400)
-
-        final_upload_path = raw_in_path
-        needs_transcode = (in_size > SUPABASE_SAFE_BYTES) or (orig_ext != '.mp4')
-
-        if needs_transcode:
-            import shutil as _shutil
-            ffmpeg_exe = None
-            try:
-                from imageio_ffmpeg import get_ffmpeg_exe
-                ffmpeg_exe = get_ffmpeg_exe()
-            except Exception:
-                ffmpeg_exe = _shutil.which("ffmpeg")
-
-            if ffmpeg_exe:
-                fd_out, transcoded_path = tempfile.mkstemp(prefix="up_vid_opt_", suffix=".mp4")
-                os.close(fd_out)
-
-                t_ff = time.perf_counter()
-                ff_cmd = [
-                    ffmpeg_exe, "-y",
-                    "-i", raw_in_path,
-                    "-t", "90",
-                    "-vf", "scale='min(1280,iw)':-2",
-                    "-c:v", "libx264",
-                    "-preset", "ultrafast",
-                    "-crf", "27",
-                    "-maxrate", "3.2M",
-                    "-bufsize", "6.4M",
-                    "-pix_fmt", "yuv420p",
-                    "-threads", "0",
-                    "-c:a", "aac",
-                    "-b:a", "96k",
-                    "-movflags", "+faststart",
-                    transcoded_path,
-                ]
-                subprocess.run(ff_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=150)
-                out_size = os.path.getsize(transcoded_path)
-                print(
-                    f"[VIDEO UPLOAD] Transcoded {in_size / (1024*1024):.1f}MB -> {out_size / (1024*1024):.1f}MB "
-                    f"in {time.perf_counter() - t_ff:.2f}s"
-                )
-                if out_size > 0:
-                    final_upload_path = transcoded_path
-                    orig_ext = '.mp4'
-
-        out_ext = '.mp4' if final_upload_path == transcoded_path else orig_ext
-        out_mime = 'video/mp4' if out_ext == '.mp4' else 'application/octet-stream'
-        dest_path = f"videos/{int(time.time() * 1000)}_{uuid.uuid4().hex[:10]}{out_ext}"
-        url = storage_service.upload_file(final_upload_path, dest_path, out_mime)
-        cache_uploaded_video_file(url, final_upload_path)
+        try:
+            url = storage_service.upload_file(file_path, dest_path, content_type)
+        except Exception as up_err:
+            err_s = str(up_err)
+            if "413" in err_s or "EntityTooLarge" in err_s or "Payload too large" in err_s:
+                ok = _compress_video_under_limit(file_path, compressed_path)
+                if not ok:
+                    raise RuntimeError(
+                        "Video exceeds storage 50MB limit and could not be compressed cleanly. "
+                        "Raise Supabase Storage Global File Size Limit above 50MB or use a smaller clip."
+                    )
+                dest_path = f"videos/{uuid.uuid4().hex}.mp4"
+                url = storage_service.upload_file(compressed_path, dest_path, "video/mp4")
+            else:
+                raise
 
         return JsonResponse({
             "success": True,
@@ -1621,18 +1577,16 @@ def upload_video(request):
             "data": {"url": url},
             "message": "Video uploaded successfully",
         })
-    except subprocess.TimeoutExpired:
-        return JsonResponse({"detail": "Video processing timed out. Please try a shorter clip (under 90 seconds)."}, status=504)
     except Exception as e:
-        print(f"[VIDEO UPLOAD ERROR] {e}")
-        return JsonResponse({"detail": f"Video upload failed: {e}"}, status=500)
+        print(f"Error uploading video: {e}")
+        return JsonResponse({"success": False, "detail": str(e), "message": str(e)}, status=500)
     finally:
-        for p in (raw_in_path, transcoded_path):
-            if p and os.path.exists(p):
-                try:
+        for p in (file_path, compressed_path):
+            try:
+                if p and os.path.exists(p):
                     os.remove(p)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
 
 

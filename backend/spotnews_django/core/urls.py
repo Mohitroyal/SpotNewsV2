@@ -103,7 +103,6 @@ urlpatterns = [
     path('v1/generate/<str:clipping_id>', get_clipping_status, name='get_clipping_status'),
     path('v1/generate/<str:clipping_id>/', get_clipping_status),
     path('v1/uploads/image', upload_image, name='upload_image'),
-    path('v1/uploads/image/', upload_image),
     path('v1/uploads/video', upload_video, name='upload_video'),
     path('v1/uploads/video/', upload_video),
 

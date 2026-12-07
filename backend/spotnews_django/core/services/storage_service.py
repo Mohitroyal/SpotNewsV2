@@ -1,7 +1,5 @@
 import base64
 import os
-import shutil
-import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -57,66 +55,6 @@ def get_cached_image_data_uri(public_url: str) -> Optional[str]:
             return None
         _RECENT_UPLOAD_DATA_URIS.move_to_end(public_url)
         return data_uri
-
-
-_VID_CACHE_LOCK = threading.Lock()
-_RECENT_UPLOADED_VIDEOS: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
-_VID_CACHE_MAX_ITEMS = 6
-_VID_CACHE_TTL_SEC = 900.0
-
-
-def _cleanup_expired_videos_locked(now_ts: float) -> None:
-    expired = [k for k, (ts, _) in _RECENT_UPLOADED_VIDEOS.items() if (now_ts - ts) > _VID_CACHE_TTL_SEC]
-    for k in expired:
-        _, old_path = _RECENT_UPLOADED_VIDEOS.pop(k, (0.0, ""))
-        if old_path and os.path.exists(old_path):
-            try:
-                os.remove(old_path)
-            except Exception:
-                pass
-    while len(_RECENT_UPLOADED_VIDEOS) > _VID_CACHE_MAX_ITEMS:
-        _, (_, old_path) = _RECENT_UPLOADED_VIDEOS.popitem(last=False)
-        if old_path and os.path.exists(old_path):
-            try:
-                os.remove(old_path)
-            except Exception:
-                pass
-
-
-def cache_uploaded_video_file(public_url: str, src_path: str) -> None:
-    """Keep a local temp copy of recently uploaded videos for 15m so FFmpeg generation skips re-downloading."""
-    if not public_url or not src_path or not os.path.isfile(src_path):
-        return
-    try:
-        cache_dir = os.path.join(tempfile.gettempdir(), "spotnews_vid_cache")
-        os.makedirs(cache_dir, exist_ok=True)
-        cached_path = os.path.join(cache_dir, f"vid_{int(time.time() * 1000)}_{os.path.basename(src_path)}")
-        shutil.copy2(src_path, cached_path)
-    except Exception:
-        return
-
-    now_ts = time.monotonic()
-    with _VID_CACHE_LOCK:
-        _RECENT_UPLOADED_VIDEOS[public_url] = (now_ts, cached_path)
-        _RECENT_UPLOADED_VIDEOS.move_to_end(public_url)
-        _cleanup_expired_videos_locked(now_ts)
-
-
-def get_cached_video_file(public_url: str) -> Optional[str]:
-    if not public_url or not isinstance(public_url, str):
-        return None
-    now_ts = time.monotonic()
-    with _VID_CACHE_LOCK:
-        _cleanup_expired_videos_locked(now_ts)
-        entry = _RECENT_UPLOADED_VIDEOS.get(public_url)
-        if not entry:
-            return None
-        _, path = entry
-        if not path or not os.path.isfile(path):
-            _RECENT_UPLOADED_VIDEOS.pop(public_url, None)
-            return None
-        _RECENT_UPLOADED_VIDEOS.move_to_end(public_url)
-        return path
 
 
 def _supabase_public_url(destination_path: str) -> str:
@@ -184,7 +122,7 @@ class StorageService:
         with self._http_lock:
             if self._http_client is None or self._http_pid != pid or self._http_client.is_closed:
                 self._http_client = httpx.Client(
-                    timeout=httpx.Timeout(120.0, connect=8.0),
+                    timeout=httpx.Timeout(25.0, connect=6.0),
                     limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=45.0),
                 )
                 self._http_pid = pid
@@ -208,7 +146,13 @@ class StorageService:
         except Exception as e:
             raise Exception(f"Supabase connection/permissions failed for bucket '{self.bucket}': {e}")
 
-    def upload_bytes(self, payload_bytes: bytes, destination_path: str, content_type: Optional[str] = None) -> str:
+    def upload_bytes(
+        self,
+        payload_bytes: bytes,
+        destination_path: str,
+        content_type: Optional[str] = None,
+        timeout_sec: float = 25.0,
+    ) -> str:
         """
         Fast pooled HTTP keep-alive upload directly from memory to Supabase Storage.
         """
@@ -224,6 +168,7 @@ class StorageService:
             "x-upsert": "true",
             "cache-control": "public, max-age=31536000",
         }
+        req_timeout = httpx.Timeout(timeout_sec, connect=8.0)
 
         last_err = None
         for attempt in range(3):
@@ -231,7 +176,7 @@ class StorageService:
                 time.sleep(0.35 * attempt)
             try:
                 client = self._get_http_client()
-                resp = client.post(upload_url, headers=headers, content=payload_bytes)
+                resp = client.post(upload_url, headers=headers, content=payload_bytes, timeout=req_timeout)
                 if resp.status_code >= 400:
                     raise Exception(f"HTTP {resp.status_code}: {resp.text[:160]}")
                 url = _supabase_public_url(destination_path)
@@ -241,20 +186,74 @@ class StorageService:
                 last_err = e
                 self._reset_http_client()
                 print(f"[STORAGE] Supabase upload attempt {attempt + 1} failed: {e}")
+                if "413" in str(e) or "Payload too large" in str(e) or "EntityTooLarge" in str(e):
+                    break
 
         raise Exception(f"Supabase upload failed: {last_err}")
 
     def upload_file(self, file_path: str, destination_path: str, content_type: Optional[str] = None) -> str:
         """
-        Upload a local file to Supabase Storage using the pooled HTTP client.
+        Upload a local file to Supabase Storage. Streams files > 8 MB from disk to avoid RAM spikes.
         """
-        with open(file_path, "rb") as f:
-            payload_bytes = f.read()
+        if not self.supabase_url or not self.supabase_key:
+            raise Exception("Supabase credentials missing from configuration")
+
         resolved_ct = _guess_content_type(destination_path, content_type)
-        url = self.upload_bytes(payload_bytes, destination_path, resolved_ct)
-        if destination_path.startswith("uploads/") and resolved_ct.startswith("image/"):
-            cache_uploaded_image_bytes(url, payload_bytes, resolved_ct)
-        return url
+        file_size = os.path.getsize(file_path)
+
+        if file_size <= 8 * 1024 * 1024:
+            with open(file_path, "rb") as f:
+                payload_bytes = f.read()
+            timeout_sec = 45.0 if resolved_ct.startswith("video/") else 25.0
+            url = self.upload_bytes(payload_bytes, destination_path, resolved_ct, timeout_sec=timeout_sec)
+            if destination_path.startswith("uploads/") and resolved_ct.startswith("image/"):
+                cache_uploaded_image_bytes(url, payload_bytes, resolved_ct)
+            return url
+
+        upload_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{destination_path}"
+        headers = {
+            "apikey": self.supabase_key,
+            "Authorization": f"Bearer {self.supabase_key}",
+            "Content-Type": resolved_ct,
+            "Content-Length": str(file_size),
+            "x-upsert": "true",
+            "cache-control": "public, max-age=31536000",
+        }
+        stream_timeout = httpx.Timeout(180.0, connect=10.0)
+
+        def _file_chunks(path: str, chunk_size: int = 1024 * 1024):
+            with open(path, "rb") as fh:
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        last_err = None
+        for attempt in range(3):
+            if attempt > 0:
+                time.sleep(0.5 * attempt)
+            try:
+                client = self._get_http_client()
+                resp = client.post(
+                    upload_url,
+                    headers=headers,
+                    content=_file_chunks(file_path),
+                    timeout=stream_timeout,
+                )
+                if resp.status_code >= 400:
+                    raise Exception(f"HTTP {resp.status_code}: {resp.text[:160]}")
+                url = _supabase_public_url(destination_path)
+                print(f"[STORAGE] Stream-uploaded {file_size}B to Supabase (attempt {attempt + 1}) -> {url}")
+                return url
+            except Exception as e:
+                last_err = e
+                self._reset_http_client()
+                print(f"[STORAGE] Stream upload attempt {attempt + 1} failed: {e}")
+                if "413" in str(e) or "Payload too large" in str(e) or "EntityTooLarge" in str(e):
+                    break
+
+        raise Exception(f"Supabase upload failed: {last_err}")
 
     def create_signed_url(self, destination_path: str, expires_in: int = 3600) -> str:
         if not self.supabase:
