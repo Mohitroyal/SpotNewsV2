@@ -63,10 +63,16 @@ def health_msg91(request):
 
 import base64
 import json
+import threading
 import time
+import uuid
 from django.db import connection
 from django.views.decorators.csrf import csrf_exempt
 from .jwt_auth import check_jwt, authenticate_jwt
+
+_REPORTER_STATS_CACHE = {}
+_REPORTER_STATS_CACHE_LOCK = threading.Lock()
+_REPORTER_STATS_TTL_SECONDS = 30.0
 
 
 @csrf_exempt
@@ -643,6 +649,19 @@ def reporter_follow_view(request):
 @csrf_exempt
 def reporter_stats_view(request, reporter_id):
     rep_key = str(reporter_id).strip()
+    now_ts = time.time()
+    with _REPORTER_STATS_CACHE_LOCK:
+        cached = _REPORTER_STATS_CACHE.get(rep_key)
+        if cached and (now_ts - cached[0]) < _REPORTER_STATS_TTL_SECONDS:
+            return JsonResponse(cached[1])
+
+    is_uuid = False
+    try:
+        uuid.UUID(rep_key)
+        is_uuid = True
+    except Exception:
+        is_uuid = False
+
     try:
         with connection.cursor() as cursor:
             cursor.execute('''
@@ -652,32 +671,50 @@ def reporter_stats_view(request, reporter_id):
             f_row = cursor.fetchone()
             followers = f_row[0] if f_row else 0
 
-            cursor.execute('''
-                SELECT 
-                    COALESCE(SUM(views_count), 0),
-                    COALESCE(SUM(likes_count), 0),
-                    COALESCE(SUM(comments_count), 0),
-                    COALESCE(SUM(shares_count), 0)
-                FROM public.clippings
-                WHERE (user_id::text = %s OR reporter_name = %s)
-                  AND is_posted = true
-                  AND status != 'rejected';
-            ''', [rep_key, rep_key])
+            if is_uuid:
+                cursor.execute('''
+                    SELECT 
+                        COALESCE(SUM(views_count), 0),
+                        COALESCE(SUM(likes_count), 0),
+                        COALESCE(SUM(comments_count), 0),
+                        COALESCE(SUM(shares_count), 0)
+                    FROM public.clippings
+                    WHERE user_id = %s
+                      AND is_posted = true
+                      AND status != 'rejected';
+                ''', [rep_key])
+            else:
+                cursor.execute('''
+                    SELECT 
+                        COALESCE(SUM(views_count), 0),
+                        COALESCE(SUM(likes_count), 0),
+                        COALESCE(SUM(comments_count), 0),
+                        COALESCE(SUM(shares_count), 0)
+                    FROM public.clippings
+                    WHERE (custom_layout->>'reporter_name' = %s OR custom_layout->>'reporterName' = %s)
+                      AND is_posted = true
+                      AND status != 'rejected';
+                ''', [rep_key, rep_key])
             stats_row = cursor.fetchone()
             views = stats_row[0] if stats_row else 0
             likes = stats_row[1] if stats_row else 0
             comments = stats_row[2] if stats_row else 0
             shares = stats_row[3] if stats_row else 0
 
-        return JsonResponse({
+        payload = {
             "status": "ok",
             "reporter_id": rep_key,
             "followers_count": followers,
             "total_views": views,
             "total_likes": likes,
             "total_comments": comments,
-            "total_shares": shares
-        })
+            "total_shares": shares,
+        }
+        with _REPORTER_STATS_CACHE_LOCK:
+            if len(_REPORTER_STATS_CACHE) > 2000:
+                _REPORTER_STATS_CACHE.clear()
+            _REPORTER_STATS_CACHE[rep_key] = (now_ts, payload)
+        return JsonResponse(payload)
     except Exception as e:
         return JsonResponse({
             "status": "ok",
