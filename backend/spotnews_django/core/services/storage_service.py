@@ -1,5 +1,7 @@
 import base64
 import os
+import shutil
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -55,6 +57,66 @@ def get_cached_image_data_uri(public_url: str) -> Optional[str]:
             return None
         _RECENT_UPLOAD_DATA_URIS.move_to_end(public_url)
         return data_uri
+
+
+_VID_CACHE_LOCK = threading.Lock()
+_RECENT_UPLOADED_VIDEOS: "OrderedDict[str, tuple[float, str]]" = OrderedDict()
+_VID_CACHE_MAX_ITEMS = 6
+_VID_CACHE_TTL_SEC = 900.0
+
+
+def _cleanup_expired_videos_locked(now_ts: float) -> None:
+    expired = [k for k, (ts, _) in _RECENT_UPLOADED_VIDEOS.items() if (now_ts - ts) > _VID_CACHE_TTL_SEC]
+    for k in expired:
+        _, old_path = _RECENT_UPLOADED_VIDEOS.pop(k, (0.0, ""))
+        if old_path and os.path.exists(old_path):
+            try:
+                os.remove(old_path)
+            except Exception:
+                pass
+    while len(_RECENT_UPLOADED_VIDEOS) > _VID_CACHE_MAX_ITEMS:
+        _, (_, old_path) = _RECENT_UPLOADED_VIDEOS.popitem(last=False)
+        if old_path and os.path.exists(old_path):
+            try:
+                os.remove(old_path)
+            except Exception:
+                pass
+
+
+def cache_uploaded_video_file(public_url: str, src_path: str) -> None:
+    """Keep a local temp copy of recently uploaded videos for 15m so FFmpeg generation skips re-downloading."""
+    if not public_url or not src_path or not os.path.isfile(src_path):
+        return
+    try:
+        cache_dir = os.path.join(tempfile.gettempdir(), "spotnews_vid_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        cached_path = os.path.join(cache_dir, f"vid_{int(time.time() * 1000)}_{os.path.basename(src_path)}")
+        shutil.copy2(src_path, cached_path)
+    except Exception:
+        return
+
+    now_ts = time.monotonic()
+    with _VID_CACHE_LOCK:
+        _RECENT_UPLOADED_VIDEOS[public_url] = (now_ts, cached_path)
+        _RECENT_UPLOADED_VIDEOS.move_to_end(public_url)
+        _cleanup_expired_videos_locked(now_ts)
+
+
+def get_cached_video_file(public_url: str) -> Optional[str]:
+    if not public_url or not isinstance(public_url, str):
+        return None
+    now_ts = time.monotonic()
+    with _VID_CACHE_LOCK:
+        _cleanup_expired_videos_locked(now_ts)
+        entry = _RECENT_UPLOADED_VIDEOS.get(public_url)
+        if not entry:
+            return None
+        _, path = entry
+        if not path or not os.path.isfile(path):
+            _RECENT_UPLOADED_VIDEOS.pop(public_url, None)
+            return None
+        _RECENT_UPLOADED_VIDEOS.move_to_end(public_url)
+        return path
 
 
 def _supabase_public_url(destination_path: str) -> str:
@@ -122,7 +184,7 @@ class StorageService:
         with self._http_lock:
             if self._http_client is None or self._http_pid != pid or self._http_client.is_closed:
                 self._http_client = httpx.Client(
-                    timeout=httpx.Timeout(25.0, connect=6.0),
+                    timeout=httpx.Timeout(120.0, connect=8.0),
                     limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=45.0),
                 )
                 self._http_pid = pid

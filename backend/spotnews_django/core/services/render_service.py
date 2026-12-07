@@ -538,12 +538,17 @@ class RenderService:
                     import subprocess, base64
 
                     from imageio_ffmpeg import get_ffmpeg_exe
+                    try:
+                        from core.services.storage_service import get_cached_video_file
+                        ffmpeg_video_input = get_cached_video_file(video_url) or video_url
+                    except Exception:
+                        ffmpeg_video_input = video_url
 
                     ffmpeg_exe = get_ffmpeg_exe()
 
                     cmd = [
 
-                        ffmpeg_exe, "-ss", "00:00:00", "-i", video_url,
+                        ffmpeg_exe, "-ss", "00:00:00", "-i", ffmpeg_video_input,
 
                         "-vframes", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"
 

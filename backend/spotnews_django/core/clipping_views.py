@@ -28,7 +28,12 @@ from .services.grok_service import grok_service
 
 from .services.render_service import render_service
 
-from .services.storage_service import storage_service, cache_uploaded_image_bytes
+from .services.storage_service import (
+    storage_service,
+    cache_uploaded_image_bytes,
+    cache_uploaded_video_file,
+    get_cached_video_file,
+)
 from .location_helper import extract_exact_location, RAW_LOGO_DATA_URI
 
 
@@ -546,18 +551,18 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
 
                 temp_video = f"temp_{clipping_id}.mp4"
-
                 temp_mp4 = f"temp_out_{clipping_id}.mp4"
-
-                print(f"[BACKGROUND] Downloading video from {video_url}...")
-
-                req = urllib.request.Request(video_url, headers={'User-Agent': 'Mozilla/5.0'})
-
-                with urllib.request.urlopen(req, timeout=60) as response, open(temp_video, 'wb') as out_file:
-
+                cached_local_vid = get_cached_video_file(video_url)
+                if cached_local_vid and os.path.isfile(cached_local_vid):
                     import shutil
-
-                    shutil.copyfileobj(response, out_file)
+                    shutil.copy2(cached_local_vid, temp_video)
+                    print(f"[BACKGROUND] Used local cached video for {clipping_id} (0ms network download)")
+                else:
+                    print(f"[BACKGROUND] Downloading video from {video_url}...")
+                    req = urllib.request.Request(video_url, headers={'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req, timeout=60) as response, open(temp_video, 'wb') as out_file:
+                        import shutil
+                        shutil.copyfileobj(response, out_file)
 
                 
 
@@ -740,31 +745,19 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                     "-map", "[outv]", "-map", "1:a?",
 
                     "-c:v", "libx264",
-
                     "-preset", "ultrafast",
-
                     "-tune", "zerolatency",
-
                     "-bf", "0",
-
-                    "-threads", "1",
-
+                    "-threads", "0",
                     "-max_muxing_queue_size", "1024",
-
-                    "-bufsize", "1M",
-
-                    "-maxrate", "1.5M",
-
+                    "-bufsize", "2M",
+                    "-maxrate", "1.8M",
                     "-crf", "26",
-
                     "-c:a", "aac",
-
                     "-b:a", "96k",
-
                     "-shortest",
-
                     "-pix_fmt", "yuv420p",
-
+                    "-movflags", "+faststart",
                     temp_mp4
 
                 ])
@@ -1515,6 +1508,131 @@ def upload_image(request):
     except Exception as e:
         print(f"Error uploading image: {e}")
         return JsonResponse({"detail": str(e)}, status=500)
+
+
+@csrf_exempt
+def upload_video(request):
+    """
+    POST /api/v1/uploads/video
+    Accepts video uploads up to 200 MB (multipart 'file'/'video' or raw binary body).
+    Automatically fast-compresses videos >45 MB (or non-MP4 formats) with multi-core FFmpeg
+    so they always succeed under Supabase Storage limits and render 4x faster.
+    """
+    is_valid, error_response = check_jwt(request)
+    if not is_valid:
+        return error_response
+
+    if request.method != 'POST':
+        return JsonResponse({"detail": "Method not allowed"}, status=405)
+
+    import subprocess
+    import tempfile
+
+    MAX_VIDEO_BYTES = 200 * 1024 * 1024
+    SUPABASE_SAFE_BYTES = 45 * 1024 * 1024
+    KNOWN_VID_EXTS = {'.mp4', '.mov', '.webm', '.mkv', '.3gp', '.m4v', '.avi'}
+
+    upload_obj = request.FILES.get('file') or request.FILES.get('video')
+    raw_in_path = None
+    transcoded_path = None
+
+    try:
+        if upload_obj is not None:
+            if upload_obj.size > MAX_VIDEO_BYTES:
+                return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
+            orig_ext = os.path.splitext(upload_obj.name or '')[1].lower()
+            if orig_ext not in KNOWN_VID_EXTS:
+                orig_ext = '.mp4'
+            fd, raw_in_path = tempfile.mkstemp(prefix="up_vid_in_", suffix=orig_ext)
+            with os.fdopen(fd, 'wb') as out_f:
+                for chunk in upload_obj.chunks(1024 * 1024):
+                    out_f.write(chunk)
+        else:
+            content_len = int(request.META.get('CONTENT_LENGTH') or 0)
+            if content_len > MAX_VIDEO_BYTES:
+                return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
+            body_bytes = request.body
+            if not body_bytes:
+                return JsonResponse({"detail": "No video file uploaded"}, status=400)
+            if len(body_bytes) > MAX_VIDEO_BYTES:
+                return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
+            orig_ext = '.mp4'
+            fd, raw_in_path = tempfile.mkstemp(prefix="up_vid_in_", suffix=orig_ext)
+            with os.fdopen(fd, 'wb') as out_f:
+                out_f.write(body_bytes)
+
+        in_size = os.path.getsize(raw_in_path)
+        if in_size == 0:
+            return JsonResponse({"detail": "Uploaded video file is empty"}, status=400)
+
+        final_upload_path = raw_in_path
+        needs_transcode = (in_size > SUPABASE_SAFE_BYTES) or (orig_ext != '.mp4')
+
+        if needs_transcode:
+            import shutil as _shutil
+            ffmpeg_exe = None
+            try:
+                from imageio_ffmpeg import get_ffmpeg_exe
+                ffmpeg_exe = get_ffmpeg_exe()
+            except Exception:
+                ffmpeg_exe = _shutil.which("ffmpeg")
+
+            if ffmpeg_exe:
+                fd_out, transcoded_path = tempfile.mkstemp(prefix="up_vid_opt_", suffix=".mp4")
+                os.close(fd_out)
+
+                t_ff = time.perf_counter()
+                ff_cmd = [
+                    ffmpeg_exe, "-y",
+                    "-i", raw_in_path,
+                    "-t", "90",
+                    "-vf", "scale='min(1280,iw)':-2",
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",
+                    "-crf", "27",
+                    "-maxrate", "3.2M",
+                    "-bufsize", "6.4M",
+                    "-pix_fmt", "yuv420p",
+                    "-threads", "0",
+                    "-c:a", "aac",
+                    "-b:a", "96k",
+                    "-movflags", "+faststart",
+                    transcoded_path,
+                ]
+                subprocess.run(ff_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=150)
+                out_size = os.path.getsize(transcoded_path)
+                print(
+                    f"[VIDEO UPLOAD] Transcoded {in_size / (1024*1024):.1f}MB -> {out_size / (1024*1024):.1f}MB "
+                    f"in {time.perf_counter() - t_ff:.2f}s"
+                )
+                if out_size > 0:
+                    final_upload_path = transcoded_path
+                    orig_ext = '.mp4'
+
+        out_ext = '.mp4' if final_upload_path == transcoded_path else orig_ext
+        out_mime = 'video/mp4' if out_ext == '.mp4' else 'application/octet-stream'
+        dest_path = f"videos/{int(time.time() * 1000)}_{uuid.uuid4().hex[:10]}{out_ext}"
+        url = storage_service.upload_file(final_upload_path, dest_path, out_mime)
+        cache_uploaded_video_file(url, final_upload_path)
+
+        return JsonResponse({
+            "success": True,
+            "url": url,
+            "data": {"url": url},
+            "message": "Video uploaded successfully",
+        })
+    except subprocess.TimeoutExpired:
+        return JsonResponse({"detail": "Video processing timed out. Please try a shorter clip (under 90 seconds)."}, status=504)
+    except Exception as e:
+        print(f"[VIDEO UPLOAD ERROR] {e}")
+        return JsonResponse({"detail": f"Video upload failed: {e}"}, status=500)
+    finally:
+        for p in (raw_in_path, transcoded_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
 
 

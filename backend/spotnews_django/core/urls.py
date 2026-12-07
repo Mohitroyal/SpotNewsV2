@@ -16,7 +16,7 @@ from .daily_newspaper_views import (
     serve_edition_pdf
 )
 
-from .clipping_views import create_clipping, list_clippings, upload_image, get_clipping_status
+from .clipping_views import create_clipping, list_clippings, upload_image, upload_video, get_clipping_status
 from .reporter_payment_views import (
     get_payment_config,
     create_payment_order,
@@ -103,6 +103,9 @@ urlpatterns = [
     path('v1/generate/<str:clipping_id>', get_clipping_status, name='get_clipping_status'),
     path('v1/generate/<str:clipping_id>/', get_clipping_status),
     path('v1/uploads/image', upload_image, name='upload_image'),
+    path('v1/uploads/image/', upload_image),
+    path('v1/uploads/video', upload_video, name='upload_video'),
+    path('v1/uploads/video/', upload_video),
 
     # Push Notification Endpoints (FCM HTTP v1)
     path('v1/notifications/send', send_notification_view, name='send_notification'),

@@ -11,7 +11,7 @@ def health_check(request):
     return JsonResponse({
         "status": "ok",
         "service": "spotnews-django",
-        "version": "v2.76-pro-fast-generation"
+        "version": "v2.77-pro-video-upload-and-fast-gen"
     })
 
 def health_msg91(request):
