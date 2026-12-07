@@ -11,7 +11,7 @@ def health_check(request):
     return JsonResponse({
         "status": "ok",
         "service": "spotnews-django",
-        "version": "v2.74-membership-price-499"
+        "version": "v2.76-pro-fast-generation"
     })
 
 def health_msg91(request):

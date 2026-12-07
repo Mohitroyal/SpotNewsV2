@@ -171,6 +171,11 @@ class GrokService:
 
 
         self.api_key = (os.getenv("GROK_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
+        if not self.api_key:
+            return self.format_local(content, language, image_count)
+
+        payload["temperature"] = 0.2
+        payload["max_tokens"] = min(2000, max(700, len(content) * 2 + 550))
 
         is_groq = bool(self.api_key and self.api_key.startswith("gsk_"))
         env_model = (os.getenv("GROQ_MODEL") or os.getenv("GROK_MODEL") or "").strip()
@@ -184,64 +189,40 @@ class GrokService:
                     "llama-3.1-8b-instant",
                 ]
         else:
-            models_to_try = [env_model] if env_model else ["grok-2-latest", "grok-2"]
+            models_to_try = [env_model] if env_model else ["grok-2-latest"]
 
         normalized = None
-        import asyncio
-        for model in models_to_try:
-            payload["model"] = model
-            url = "https://api.groq.com/openai/v1/chat/completions" if is_groq else self.base_url
-
-            headers = {
-
-                "Authorization": f"Bearer {self.api_key}",
-
-                "Content-Type": "application/json"
-
-            }
-
-            try:
-
-                async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
-
-                    response = await client.post(url, headers=headers, json=payload)
-
+        url = "https://api.groq.com/openai/v1/chat/completions" if is_groq else self.base_url
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.5)) as client:
+            for idx, model in enumerate(models_to_try):
+                payload["model"] = model
+                req_timeout = 6.0 if idx == 0 else 3.8
+                try:
+                    response = await client.post(url, headers=headers, json=payload, timeout=req_timeout)
                     response.raise_for_status()
-
                     result = response.json()
 
-                    
-
                     raw_content = result["choices"][0]["message"]["content"]
-
                     if raw_content.startswith("```"):
-
                         raw_content = raw_content.strip("` \n")
-
                         if raw_content.lower().startswith("json"):
-
                             raw_content = raw_content[4:].strip()
-
                     ai_content = json.loads(raw_content)
-
                     normalized = {k.lower().replace(" ", "_"): v for k, v in ai_content.items()}
-
-                    break # Success!
-
-            except Exception as e:
-
-                err_msg = str(e)
-
-                if hasattr(e, 'response') and e.response is not None:
-
-                    err_msg += f" | {e.response.text[:200]}"
-
-                status_code = getattr(getattr(e, "response", None), "status_code", None)
-                print(f"[WARNING] Model {model} failed (status {status_code}): {err_msg}")
-                if status_code in (401, 403, 404):
+                    break
+                except Exception as e:
+                    err_msg = str(e)
+                    if hasattr(e, 'response') and e.response is not None:
+                        err_msg += f" | {e.response.text[:200]}"
+                    status_code = getattr(getattr(e, "response", None), "status_code", None)
+                    print(f"[WARNING] Model {model} failed (status {status_code}): {err_msg}")
+                    if status_code in (401, 403):
+                        break
                     continue
-
-                await asyncio.sleep(0.3)
 
 
 

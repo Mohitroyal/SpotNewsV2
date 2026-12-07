@@ -91,8 +91,8 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': dj_database_url.config(
         default=os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR}/db.sqlite3"),
-        conn_max_age=20,
-        conn_health_checks=True,
+        conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '180')),
+        conn_health_checks=False,
     )
 }
 if DATABASES['default'].get('ENGINE', '').endswith('postgresql'):
