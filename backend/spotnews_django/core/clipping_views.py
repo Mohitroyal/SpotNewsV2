@@ -58,19 +58,22 @@ def _get_executors():
         return _GEN_EXECUTOR, _AUX_EXECUTOR
 
 
-def _strip_heavy_inline_blobs(obj):
-    """Avoid storing multi-MB inline data: URIs inside clippings.custom_layout TOAST."""
+def _strip_heavy_inline_blobs(obj, _key: str = ""):
+    """Avoid storing multi-MB inline data: URIs inside clippings.custom_layout TOAST while preserving reporter avatars."""
     if isinstance(obj, dict):
         cleaned = {}
         for k, v in obj.items():
             if k == "raw_logo_data_uri":
                 continue
-            cleaned[k] = _strip_heavy_inline_blobs(v)
+            cleaned[k] = _strip_heavy_inline_blobs(v, k)
         return cleaned
     if isinstance(obj, list):
-        return [_strip_heavy_inline_blobs(item) for item in obj]
+        return [_strip_heavy_inline_blobs(item, _key) for item in obj]
     if isinstance(obj, str) and obj.startswith("data:") and len(obj) > 2048:
-        return "[inline-data-uri]"
+        if _key in ("reporter_image", "reporterImage") and len(obj) <= 200_000:
+            return obj
+        if len(obj) > 150_000:
+            return "[inline-data-uri]"
     return obj
 
 
@@ -529,31 +532,35 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                 _update_stage_sync("Generating Video (This takes 1-2 minutes)...", 90)
 
-                import httpx
+                import urllib.request
+
                 import subprocess
+
+                import gc
+
                 from PIL import Image
 
+                from imageio_ffmpeg import get_ffmpeg_exe
+
+                
+
+                gc.collect()
+
+
+
                 temp_video = f"temp_{clipping_id}.mp4"
+
                 temp_mp4 = f"temp_out_{clipping_id}.mp4"
+
                 print(f"[BACKGROUND] Downloading video from {video_url}...")
-                dl_ok = False
-                last_dl_err = None
-                for dl_attempt in range(3):
-                    try:
-                        with httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0), follow_redirects=True) as dl_client:
-                            with dl_client.stream("GET", video_url, headers={"User-Agent": "SpotNews-Worker/1.0"}) as resp:
-                                resp.raise_for_status()
-                                with open(temp_video, "wb") as out_file:
-                                    for chunk in resp.iter_bytes(chunk_size=512 * 1024):
-                                        if chunk:
-                                            out_file.write(chunk)
-                        dl_ok = True
-                        break
-                    except Exception as dl_err:
-                        last_dl_err = dl_err
-                        time.sleep(0.5 * (dl_attempt + 1))
-                if not dl_ok:
-                    raise RuntimeError(f"Video download failed: {last_dl_err}")
+
+                req = urllib.request.Request(video_url, headers={'User-Agent': 'Mozilla/5.0'})
+
+                with urllib.request.urlopen(req, timeout=60) as response, open(temp_video, 'wb') as out_file:
+
+                    import shutil
+
+                    shutil.copyfileobj(response, out_file)
 
                 
 
@@ -620,7 +627,10 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                 
 
                 print(f"[BACKGROUND] Running FFmpeg overlay at {x},{y} ({w}x{h}) on {temp_bg_video}")
-                ffmpeg_exe = _resolve_ffmpeg_exe()
+
+                ffmpeg_exe = get_ffmpeg_exe()
+
+                gc.collect()
 
 
 
@@ -711,37 +721,61 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
 
                 cmd = [
+
                     ffmpeg_exe, "-y",
-                    "-fflags", "+genpts",
-                    "-loop", "1", "-framerate", "24", "-i", temp_bg_video,
+
+                    "-loop", "1", "-i", temp_bg_video,
+
                     "-t", "60",
+
                     "-i", temp_video,
+
                 ]
 
                 if has_overlay:
+
                     cmd.extend(["-i", temp_overlay_video])
 
                 cmd.extend([
+
                     "-filter_complex", vf_filter,
+
                     "-map", "[outv]", "-map", "1:a?",
+
                     "-c:v", "libx264",
-                    "-preset", "veryfast",
+
+                    "-preset", "ultrafast",
+
                     "-tune", "zerolatency",
+
                     "-bf", "0",
-                    "-threads", "2",
-                    "-max_muxing_queue_size", "2048",
-                    "-bufsize", "4M",
-                    "-maxrate", "2.5M",
-                    "-crf", "25",
+
+                    "-threads", "1",
+
+                    "-max_muxing_queue_size", "1024",
+
+                    "-bufsize", "1M",
+
+                    "-maxrate", "1.5M",
+
+                    "-crf", "26",
+
                     "-c:a", "aac",
+
                     "-b:a", "96k",
-                    "-movflags", "+faststart",
+
                     "-shortest",
+
                     "-pix_fmt", "yuv420p",
-                    temp_mp4,
+
+                    temp_mp4
+
                 ])
 
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+
+                
+
                 mp4_url = storage_service.upload_file(temp_mp4, f"clippings/{clipping_id}_{timestamp}.mp4", "video/mp4")
 
             except Exception as vid_err:
@@ -1285,12 +1319,6 @@ def list_clippings(request):
 
     try:
         user_id = payload.get("sub") or payload.get("user_id")
-        if payload.get("role"):
-            data["_jwt_role"] = payload.get("role")
-        if payload.get("email") and not data.get("email"):
-            data["user_email"] = payload.get("email")
-
-        
 
         page = int(request.GET.get('page', 1))
 
@@ -1484,109 +1512,6 @@ def upload_image(request):
     except Exception as e:
         print(f"Error uploading image: {e}")
         return JsonResponse({"detail": str(e)}, status=500)
-
-
-def _resolve_ffmpeg_exe() -> str:
-    try:
-        from imageio_ffmpeg import get_ffmpeg_exe
-        return get_ffmpeg_exe()
-    except ImportError:
-        import shutil
-        exe = shutil.which("ffmpeg")
-        if exe:
-            return exe
-        raise RuntimeError("ffmpeg binary not found (install imageio-ffmpeg or ffmpeg)")
-
-
-def _compress_video_under_limit(src_path: str, dst_path: str, max_bytes: int = 46 * 1024 * 1024) -> bool:
-    """Transcode/compress oversized videos with FFmpeg so they stay under Supabase's single-POST cap."""
-    import subprocess
-
-    ffmpeg_exe = _resolve_ffmpeg_exe()
-    cmd = [
-        ffmpeg_exe, "-y",
-        "-i", src_path,
-        "-vf", "scale='min(1280,iw)':-2",
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "27",
-        "-maxrate", "1800k",
-        "-bufsize", "3600k",
-        "-c:a", "aac",
-        "-b:a", "96k",
-        "-movflags", "+faststart",
-        "-pix_fmt", "yuv420p",
-        dst_path,
-    ]
-    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
-    return proc.returncode == 0 and os.path.isfile(dst_path) and 0 < os.path.getsize(dst_path) <= max_bytes
-
-
-@csrf_exempt
-def upload_video(request):
-    """
-    POST /api/v1/uploads/video
-    Upload a video file (up to 200MB). Auto-compresses with FFmpeg if Supabase rejects >50MB with 413.
-    """
-    is_valid, error_response = check_jwt(request)
-    if not is_valid:
-        return error_response
-
-    if request.method != 'POST':
-        return JsonResponse({"detail": "Method not allowed"}, status=405)
-
-    upload_file = request.FILES.get('file') or request.FILES.get('video')
-    if not upload_file:
-        return JsonResponse({"detail": "No video file uploaded"}, status=400)
-
-    if upload_file.size > 200 * 1024 * 1024:
-        return JsonResponse({"detail": "Video exceeds maximum allowed size of 200MB."}, status=413)
-
-    fs = FileSystemStorage()
-    ext = os.path.splitext(upload_file.name)[1].lower() or '.mp4'
-    if ext not in ('.mp4', '.mov', '.webm', '.m4v', '.3gp', '.mkv', '.avi'):
-        ext = '.mp4'
-
-    raw_name = fs.save(f"temp_vid_{uuid.uuid4().hex}{ext}", upload_file)
-    file_path = fs.path(raw_name)
-    compressed_path = f"{file_path}_compressed.mp4"
-
-    try:
-        content_type = upload_file.content_type or 'video/mp4'
-        dest_path = f"videos/{uuid.uuid4().hex}{ext}"
-
-        try:
-            url = storage_service.upload_file(file_path, dest_path, content_type)
-        except Exception as up_err:
-            err_s = str(up_err)
-            if "413" in err_s or "EntityTooLarge" in err_s or "Payload too large" in err_s:
-                ok = _compress_video_under_limit(file_path, compressed_path)
-                if not ok:
-                    raise RuntimeError(
-                        "Video exceeds storage 50MB limit and could not be compressed cleanly. "
-                        "Raise Supabase Storage Global File Size Limit above 50MB or use a smaller clip."
-                    )
-                dest_path = f"videos/{uuid.uuid4().hex}.mp4"
-                url = storage_service.upload_file(compressed_path, dest_path, "video/mp4")
-            else:
-                raise
-
-        return JsonResponse({
-            "success": True,
-            "url": url,
-            "data": {"url": url},
-            "message": "Video uploaded successfully",
-        })
-    except Exception as e:
-        print(f"Error uploading video: {e}")
-        return JsonResponse({"success": False, "detail": str(e), "message": str(e)}, status=500)
-    finally:
-        for p in (file_path, compressed_path):
-            try:
-                if p and os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
 
 
 
