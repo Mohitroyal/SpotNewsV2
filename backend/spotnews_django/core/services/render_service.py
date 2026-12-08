@@ -311,7 +311,7 @@ class RenderService:
 
         self.env = Environment(loader=FileSystemLoader(template_dir))
 
-        self._max_concurrent_pages = max(1, int(os.getenv("RENDER_CONCURRENCY", "2")))
+        self._max_concurrent_pages = max(2, int(os.getenv("RENDER_CONCURRENCY", "3")))
         self.semaphore = asyncio.Semaphore(self._max_concurrent_pages)
 
         # Persistent Playwright event-loop thread & warm Chromium browser state (fork-safe per PID)

@@ -32,8 +32,9 @@ from .services.storage_service import storage_service, cache_uploaded_image_byte
 from .location_helper import extract_exact_location, RAW_LOGO_DATA_URI
 
 
-_MAX_GEN_CONCURRENCY = max(1, int(os.getenv("RENDER_CONCURRENCY", "2")))
+_MAX_GEN_CONCURRENCY = max(2, int(os.getenv("RENDER_CONCURRENCY", "3")))
 _INSTANCE_GENERATION_SEMAPHORE = threading.Semaphore(_MAX_GEN_CONCURRENCY)
+_VIDEO_FFMPEG_SEMAPHORE = threading.Semaphore(1)
 
 _EXECUTOR_LOCK = threading.Lock()
 _EXECUTOR_PID = None
@@ -52,28 +53,25 @@ def _get_executors():
     pid = os.getpid()
     with _EXECUTOR_LOCK:
         if _GEN_EXECUTOR is None or _AUX_EXECUTOR is None or _EXECUTOR_PID != pid:
-            _GEN_EXECUTOR = ThreadPoolExecutor(max_workers=_MAX_GEN_CONCURRENCY + 1, thread_name_prefix="clip-gen")
-            _AUX_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="clip-aux")
+            _GEN_EXECUTOR = ThreadPoolExecutor(max_workers=max(10, _MAX_GEN_CONCURRENCY * 3), thread_name_prefix="clip-gen")
+            _AUX_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="clip-aux")
             _EXECUTOR_PID = pid
         return _GEN_EXECUTOR, _AUX_EXECUTOR
 
 
-def _strip_heavy_inline_blobs(obj, _key: str = ""):
-    """Avoid storing multi-MB inline data: URIs inside clippings.custom_layout TOAST while preserving reporter avatars."""
+def _strip_heavy_inline_blobs(obj):
+    """Avoid storing multi-MB inline data: URIs inside clippings.custom_layout TOAST."""
     if isinstance(obj, dict):
         cleaned = {}
         for k, v in obj.items():
             if k == "raw_logo_data_uri":
                 continue
-            cleaned[k] = _strip_heavy_inline_blobs(v, k)
+            cleaned[k] = _strip_heavy_inline_blobs(v)
         return cleaned
     if isinstance(obj, list):
-        return [_strip_heavy_inline_blobs(item, _key) for item in obj]
+        return [_strip_heavy_inline_blobs(item) for item in obj]
     if isinstance(obj, str) and obj.startswith("data:") and len(obj) > 2048:
-        if _key in ("reporter_image", "reporterImage") and len(obj) <= 200_000:
-            return obj
-        if len(obj) > 150_000:
-            return "[inline-data-uri]"
+        return "[inline-data-uri]"
     return obj
 
 
@@ -145,8 +143,9 @@ def run_clipping_generation_background(clipping_id, data, user_id):
     render_data = {}
     template_id = str(data.get("template_id") or "classic").strip()
 
-    # Bounded single-job execution: allow only ONE active heavyweight generation per instance
-    acquired = _INSTANCE_GENERATION_SEMAPHORE.acquire(timeout=180.0)
+    # Bounded Playwright render concurrency (released immediately before any slow FFmpeg video encode)
+    acquired = _INSTANCE_GENERATION_SEMAPHORE.acquire(timeout=45.0)
+    sem_held = acquired
     if not acquired:
         err_msg = "Server busy: Generation queue timeout. Another clipping is currently rendering. Please retry."
         print(f"[CONCURRENCY] Clipping {clipping_id} rejected: instance generation slot occupied.")
@@ -466,6 +465,12 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             return temp_png, temp_pdf, temp_overlay, hero_box, overlay_box, render_data, template_id
 
 
+        # Release DB connection before Playwright Chromium render so connections never sit idle under load
+        try:
+            connection.close()
+        except Exception:
+            pass
+
         # Run async code inside the worker thread
         temp_png, temp_pdf, temp_overlay, hero_box, overlay_box, gen_render_data, gen_template_id = asyncio.run(asyncio.wait_for(_generate(), timeout=85.0))
         if gen_render_data:
@@ -506,7 +511,13 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             print(f"[BACKGROUND PDF UPLOAD WARN] Non-fatal PDF upload failure for {clipping_id}: {pdf_err}")
         print(f"[TIMING] Clipping {clipping_id} parallel PNG+PDF upload finished in {time.perf_counter() - t_up_start:.2f}s")
 
-        
+        # Release Playwright render slot BEFORE any slow FFmpeg video encode so photo clippings never queue behind videos
+        if sem_held:
+            try:
+                _INSTANCE_GENERATION_SEMAPHORE.release()
+            except Exception:
+                pass
+            sem_held = False
 
         mp4_url = None
 
@@ -528,7 +539,10 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
             temp_overlay_video = None
 
+            vid_sem_acquired = _VIDEO_FFMPEG_SEMAPHORE.acquire(timeout=180.0)
             try:
+                if not vid_sem_acquired:
+                    raise RuntimeError("Video encoder busy timeout")
 
                 _update_stage_sync("Generating Video (This takes 1-2 minutes)...", 90)
 
@@ -787,6 +801,11 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                 traceback.print_exc()
 
             finally:
+                if vid_sem_acquired:
+                    try:
+                        _VIDEO_FFMPEG_SEMAPHORE.release()
+                    except Exception:
+                        pass
 
                 if temp_video and os.path.exists(temp_video): os.remove(temp_video)
 
@@ -1050,10 +1069,12 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                     os.remove(p)
             except Exception:
                 pass
-        try:
-            _INSTANCE_GENERATION_SEMAPHORE.release()
-        except Exception:
-            pass
+        if sem_held:
+            try:
+                _INSTANCE_GENERATION_SEMAPHORE.release()
+            except Exception:
+                pass
+            sem_held = False
         try:
             close_old_connections()
         except Exception:
@@ -1319,6 +1340,12 @@ def list_clippings(request):
 
     try:
         user_id = payload.get("sub") or payload.get("user_id")
+        if payload.get("role"):
+            data["_jwt_role"] = payload.get("role")
+        if payload.get("email") and not data.get("email"):
+            data["user_email"] = payload.get("email")
+
+        
 
         page = int(request.GET.get('page', 1))
 
