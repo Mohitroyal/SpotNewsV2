@@ -1046,9 +1046,9 @@ class RenderService:
 
         template_key_clean = (data.get('template_id') or '').lower().replace('-', '_')
 
-        heading_bg = data.get('heading_bg')
+        heading_bg = (data.get('heading_bg') or '').strip()
 
-        if ('rti_express' in template_key_clean or 'rti_express' in str(data.get('logo_id', ''))) and (not heading_bg or heading_bg.lower() in ['#ffffff', '#fff', 'white']):
+        if ('rti_express' in template_key_clean or 'rti_express' in str(data.get('logo_id', ''))) and not heading_bg:
 
             heading_bg = "#CC2222"
 

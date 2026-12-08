@@ -46,6 +46,25 @@ _KNOWN_PUBLIC_USER_IDS = set()
 _USER_LOCATION_CACHE = {}   # user_id -> (ts, district, state)
 _USER_ADMIN_CACHE = {}      # user_id -> (ts, is_admin)
 _AUTO_APPROVE_CACHE = {"ts": 0.0, "val": True}
+_CLIPPING_STYLE_SIGS = {}   # client_clipping_id -> style/content fingerprint
+
+
+def _clipping_style_signature(data: dict) -> str:
+    imgs = data.get("image_urls") or data.get("imageUrls") or []
+    if not imgs and (data.get("image_url") or data.get("imageUrl")):
+        imgs = [data.get("image_url") or data.get("imageUrl")]
+    return "|".join([
+        str(data.get("template_id") or data.get("templateId") or "classic").strip().lower(),
+        str(data.get("heading_bg") or data.get("headingBg") or data.get("headingBgColour") or "").strip().lower(),
+        str(data.get("border_color") or data.get("borderColor") or data.get("borderColour") or "").strip().lower(),
+        str(data.get("primary_color") or data.get("primaryColor") or "").strip().lower(),
+        str(data.get("image_layout") or data.get("imageLayout") or "").strip().lower(),
+        str(data.get("logo_id") or data.get("logoId") or "").strip().lower(),
+        str(data.get("font_family") or data.get("fontFamily") or "").strip().lower(),
+        str(data.get("layout_columns") or data.get("layoutColumns") or "").strip().lower(),
+        ",".join(str(u or "") for u in imgs),
+        str(data.get("video_url") or data.get("videoUrl") or "").strip(),
+    ])
 
 
 def _get_executors():
@@ -408,9 +427,9 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                 "language": language,
 
-                "layout_columns": data.get("layout_columns", "auto"),
+                "layout_columns": data.get("layout_columns") if data.get("layout_columns") is not None else data.get("layoutColumns", "auto"),
 
-                "font_family": data.get("font_family", "noto_serif"),
+                "font_family": data.get("font_family") or data.get("fontFamily") or "noto_serif",
 
                 "logo_id": data.get("logo_id") or data.get("logoId") or ("rti_express" if template_id in ["hero-image", "custom"] else template_id),
 
@@ -418,19 +437,19 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                 "is_premium": False,
 
-                "show_watermark": data.get("show_watermark", True),
+                "show_watermark": data.get("show_watermark") if "show_watermark" in data else data.get("showWatermark", True),
 
-                "show_inner_borders": data.get("show_inner_borders", True),
+                "show_inner_borders": data.get("show_inner_borders") if "show_inner_borders" in data else data.get("showInnerBorders", True),
 
-                "show_outer_border": data.get("show_outer_border", True),
+                "show_outer_border": data.get("show_outer_border") if "show_outer_border" in data else data.get("showOuterBorder", True),
 
                 "image_layout": resolved_image_layout,
 
-                "heading_bg": data.get("heading_bg", None),
+                "heading_bg": data.get("heading_bg") or data.get("headingBg") or data.get("headingBgColour") or None,
 
-                "border_color": data.get("border_color", None),
+                "border_color": data.get("border_color") or data.get("borderColor") or data.get("borderColour") or None,
 
-                "primary_color": data.get("primary_color", None),
+                "primary_color": data.get("primary_color") or data.get("primaryColor") or None,
 
                 "category": data.get("category", ""),
 
@@ -1200,6 +1219,15 @@ def create_clipping(request):
 
         # Check for client-supplied ID or idempotency key to prevent duplicate jobs from retries
         client_clipping_id = data.get("id") or data.get("clipping_id")
+        incoming_style_sig = _clipping_style_signature(data)
+        style_changed_for_client_id = False
+        if client_clipping_id:
+            with _CACHE_LOCK:
+                prev_sig = _CLIPPING_STYLE_SIGS.get(str(client_clipping_id))
+            if prev_sig is not None and prev_sig != incoming_style_sig:
+                style_changed_for_client_id = True
+                client_clipping_id = None
+
         if client_clipping_id:
             try:
                 def _check_existing():
@@ -1222,7 +1250,11 @@ def create_clipping(request):
             except Exception as e:
                 print(f"[IDEMPOTENCY CHECK ERROR] {e}")
 
-        clipping_id = str(client_clipping_id) if client_clipping_id else str(uuid.uuid4())
+        clipping_id = str(client_clipping_id) if (client_clipping_id and not style_changed_for_client_id) else str(uuid.uuid4())
+        with _CACHE_LOCK:
+            if len(_CLIPPING_STYLE_SIGS) > 500:
+                _CLIPPING_STYLE_SIGS.clear()
+            _CLIPPING_STYLE_SIGS[clipping_id] = incoming_style_sig
 
         req_state = (data.get('state') or '').strip() or 'Andhra Pradesh'
         req_district = (data.get('district') or '').strip() or 'All'
