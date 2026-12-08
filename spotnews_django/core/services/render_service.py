@@ -158,8 +158,8 @@ def _log_memory(stage: str):
         print(f"[MEMORY] {stage} | Container/Tree: {cur_mb:.1f} MB (Peak: {peak_mb:.1f} MB, Limit: {limit_mb:.0f} MB, Source: {source}) | Python RSS: {proc_rss:.1f} MB")
         sys.stdout.flush()
 
-        if cur_mb > 420:
-            print(f"[MEMORY WARNING] Total usage ({cur_mb:.1f} MB) approaching Render 512MB limit! Triggering immediate GC.")
+        if cur_mb > 1600:
+            print(f"[MEMORY WARNING] Total usage ({cur_mb:.1f} MB) high! Triggering GC.")
             sys.stdout.flush()
             gc.collect()
             try:
@@ -245,6 +245,58 @@ def _get_chromium_executable() -> Optional[str]:
 
 
 
+_FONT_FACE_CSS_CACHE: Dict[str, str] = {}
+_FONT_CACHE_LOCK = threading.Lock()
+
+
+def _get_cached_local_fonts_css(lang_code: str) -> str:
+    """Build and cache base64 @font-face CSS from static/fonts so Chromium never blocks on file:// or network."""
+    with _FONT_CACHE_LOCK:
+        if lang_code in _FONT_FACE_CSS_CACHE:
+            return _FONT_FACE_CSS_CACHE[lang_code]
+
+    import base64
+
+    cand_dirs = [
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "static", "fonts")),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static", "fonts")),
+    ]
+    font_dir = next((d for d in cand_dirs if os.path.isdir(d)), cand_dirs[0])
+
+    font_file_mapping = {
+        "hi": [("Noto Sans Devanagari", "NotoSansDevanagari"), ("Noto Serif Devanagari", "NotoSerifDevanagari")],
+        "mr": [("Noto Sans Devanagari", "NotoSansDevanagari"), ("Noto Serif Devanagari", "NotoSerifDevanagari")],
+        "kn": [("Noto Sans Kannada", "NotoSansKannada"), ("Noto Serif Kannada", "NotoSerifKannada")],
+        "ml": [("Noto Sans Malayalam", "NotoSansMalayalam"), ("Noto Serif Malayalam", "NotoSerifMalayalam")],
+        "te": [("Noto Sans Telugu", "NotoSansTelugu"), ("Noto Serif Telugu", "NotoSerifTelugu")],
+        "ta": [("Noto Sans Tamil", "NotoSansTamil"), ("Noto Serif Tamil", "NotoSerifTamil")],
+        "bn": [("Noto Sans Bengali", "NotoSansBengali"), ("Noto Serif Bengali", "NotoSerifBengali")],
+        "gu": [("Noto Sans Gujarati", "NotoSansGujarati"), ("Noto Serif Gujarati", "NotoSerifGujarati")],
+        "pa": [("Noto Sans Gurmukhi", "NotoSansGurmukhi"), ("Noto Serif Gurmukhi", "NotoSerifGurmukhi")],
+        "or": [("Noto Sans Oriya", "NotoSansOriya"), ("Noto Serif Oriya", "NotoSerifOriya")],
+    }
+
+    font_faces = []
+    for family_name, file_prefix in font_file_mapping.get(lang_code, []):
+        for weight, suffix in ((400, "Regular"), (700, "Bold")):
+            fpath = os.path.join(font_dir, f"{file_prefix}-{suffix}.ttf")
+            if os.path.isfile(fpath) and os.path.getsize(fpath) > 64:
+                try:
+                    with open(fpath, "rb") as ff:
+                        b64_font = base64.b64encode(ff.read()).decode("ascii")
+                    font_faces.append(
+                        f"@font-face {{ font-family: '{family_name}'; font-style: normal; font-weight: {weight}; "
+                        f"src: url('data:font/ttf;base64,{b64_font}') format('truetype'); }}"
+                    )
+                except Exception:
+                    pass
+
+    css = f"<style id=\"local-fonts-enforcer\">{''.join(font_faces)}</style>" if font_faces else ""
+    with _FONT_CACHE_LOCK:
+        _FONT_FACE_CSS_CACHE[lang_code] = css
+    return css
+
+
 class RenderService:
 
     def __init__(self):
@@ -259,25 +311,43 @@ class RenderService:
 
         self.env = Environment(loader=FileSystemLoader(template_dir))
 
-        # Prevent concurrent Chromium instances on a 512MB RAM free tier
+        self._max_concurrent_pages = max(2, int(os.getenv("RENDER_CONCURRENCY", "3")))
+        self.semaphore = asyncio.Semaphore(self._max_concurrent_pages)
 
-        self.semaphore = asyncio.Semaphore(1)
-
-
-
-        # Build the static logo base URL from the running service URL
-
-        # On Render: RENDER_EXTERNAL_URL = "https://newsflow-backend.onrender.com"
+        # Persistent Playwright event-loop thread & warm Chromium browser state (fork-safe per PID)
+        self._pw_thread_lock = threading.Lock()
+        self._pw_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pw_thread: Optional[threading.Thread] = None
+        self._pw_pid: Optional[int] = None
+        self._pw_driver = None
+        self._browser = None
+        self._browser_lock: Optional[asyncio.Lock] = None
+        self._page_sem: Optional[asyncio.Semaphore] = None
+        self._active_pages = 0
+        self._total_renders = 0
 
         service_url = os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000")
-
         self._logo_base = f"{service_url}/static/logos"
+        self._embedded_logos: Dict[str, str] = {}
+        self._preload_svg_logos()
 
-
+    def _preload_svg_logos(self) -> None:
+        import base64
+        logos_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "static", "logos"))
+        for key in ("bharath_reporter", "rti_express", "national_news", "extra_news"):
+            svg_path = os.path.join(logos_dir, f"{key}.svg")
+            if os.path.isfile(svg_path) and os.path.getsize(svg_path) > 0:
+                try:
+                    with open(svg_path, "rb") as sf:
+                        b64_svg = base64.b64encode(sf.read()).decode("ascii")
+                    self._embedded_logos[key] = f"data:image/svg+xml;base64,{b64_svg}"
+                except Exception:
+                    pass
 
     async def render_html(self, data: Dict[str, Any], template_name: str = "classic.html") -> str:
 
         """Renders the newspaper template with user data."""
+        data = dict(data)
 
         # 1. Headline safety fallback
 
@@ -437,9 +507,23 @@ class RenderService:
 
 
 
-        if not valid_imgs:
+        video_url = data.get("video_url") or data.get("videoUrl")
 
-            video_url = data.get("video_url") or data.get("videoUrl")
+        if not valid_imgs and video_url:
+            try:
+                import subprocess, base64
+                from imageio_ffmpeg import get_ffmpeg_exe
+                ffmpeg_exe = get_ffmpeg_exe()
+                cmd = [
+                    ffmpeg_exe, "-ss", "00:00:00", "-i", video_url,
+                    "-vframes", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                if proc.returncode == 0 and proc.stdout:
+                    b64 = base64.b64encode(proc.stdout).decode('utf-8')
+                    valid_imgs = [f"data:image/jpeg;base64,{b64}"]
+            except Exception as e:
+                print(f"[BACKGROUND ERROR] Failed to extract video thumbnail: {e}")
 
         if "exact_location" not in data or not data["exact_location"]:
             try:
@@ -461,36 +545,6 @@ class RenderService:
             except Exception:
                 pass
 
-            if video_url:
-
-                try:
-
-                    import subprocess, base64
-
-                    from imageio_ffmpeg import get_ffmpeg_exe
-
-                    ffmpeg_exe = get_ffmpeg_exe()
-
-                    cmd = [
-
-                        ffmpeg_exe, "-ss", "00:00:00", "-i", video_url,
-
-                        "-vframes", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"
-
-                    ]
-
-                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-
-                    if proc.returncode == 0 and proc.stdout:
-
-                        b64 = base64.b64encode(proc.stdout).decode('utf-8')
-
-                        valid_imgs = [f"data:image/jpeg;base64,{b64}"]
-
-                except Exception as e:
-
-                    print(f"[BACKGROUND ERROR] Failed to extract video thumbnail: {e}")
-
 
 
         if not valid_imgs:
@@ -510,12 +564,24 @@ class RenderService:
             data["image_urls"] = [default_icon] if default_icon else []
 
         else:
+            try:
+                from core.services.storage_service import get_cached_image_data_uri
+                resolved_imgs = [get_cached_image_data_uri(u) or u for u in valid_imgs]
+            except Exception:
+                resolved_imgs = valid_imgs
+            data["image_url"] = resolved_imgs[0]
+            data["image_urls"] = resolved_imgs
 
-            data["image_url"] = valid_imgs[0]
-
-            data["image_urls"] = valid_imgs
-
-
+        for asset_field in ("reporter_image", "logo_url"):
+            val = data.get(asset_field)
+            if isinstance(val, str) and val.startswith("http"):
+                try:
+                    from core.services.storage_service import get_cached_image_data_uri
+                    cached_uri = get_cached_image_data_uri(val)
+                    if cached_uri:
+                        data[asset_field] = cached_uri
+                except Exception:
+                    pass
 
         # 4. Logo/template safety fallback
 
@@ -545,7 +611,7 @@ class RenderService:
 
                 "publication_name": "Bharath Reporter",
 
-                "logo_url": f"{self._logo_base}/bharath_reporter.svg",
+                "logo_url": self._embedded_logos.get("bharath_reporter") or f"{self._logo_base}/bharath_reporter.svg",
 
             },
 
@@ -557,7 +623,7 @@ class RenderService:
 
                 "publication_name": "RTI Express",
 
-                "logo_url": f"{self._logo_base}/rti_express.svg",
+                "logo_url": self._embedded_logos.get("rti_express") or f"{self._logo_base}/rti_express.svg",
 
             },
 
@@ -569,7 +635,7 @@ class RenderService:
 
                 "publication_name": "National News Reporter",
 
-                "logo_url": f"{self._logo_base}/national_news.svg",
+                "logo_url": self._embedded_logos.get("national_news") or f"{self._logo_base}/national_news.svg",
 
             },
 
@@ -581,7 +647,7 @@ class RenderService:
 
                 "publication_name": "The Extra News",
 
-                "logo_url": f"{self._logo_base}/extra_news.svg",
+                "logo_url": self._embedded_logos.get("extra_news") or f"{self._logo_base}/extra_news.svg",
 
             },
 
@@ -593,7 +659,7 @@ class RenderService:
 
                 "publication_name": "RTI Express",
 
-                "logo_url": f"{self._logo_base}/rti_express.svg",
+                "logo_url": self._embedded_logos.get("rti_express") or f"{self._logo_base}/rti_express.svg",
 
             },
 
@@ -908,78 +974,7 @@ class RenderService:
 
 
         if indic_font_override:
-
-            # Generate absolute local file paths for the fonts to bypass network/CORS issues
-
-            font_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static", "fonts")).replace("\\", "/")
-
-            
-
-            # Map lang_code to the font family names and file prefixes
-
-            font_file_mapping = {
-
-                "hi": [("Noto Sans Devanagari", "NotoSansDevanagari"), ("Noto Serif Devanagari", "NotoSerifDevanagari")],
-
-                "mr": [("Noto Sans Devanagari", "NotoSansDevanagari"), ("Noto Serif Devanagari", "NotoSerifDevanagari")],
-
-                "kn": [("Noto Sans Kannada", "NotoSansKannada"), ("Noto Serif Kannada", "NotoSerifKannada")],
-
-                "ml": [("Noto Sans Malayalam", "NotoSansMalayalam"), ("Noto Serif Malayalam", "NotoSerifMalayalam")],
-
-                "te": [("Noto Sans Telugu", "NotoSansTelugu"), ("Noto Serif Telugu", "NotoSerifTelugu")],
-
-                "ta": [("Noto Sans Tamil", "NotoSansTamil"), ("Noto Serif Tamil", "NotoSerifTamil")],
-
-                "bn": [("Noto Sans Bengali", "NotoSansBengali"), ("Noto Serif Bengali", "NotoSerifBengali")],
-
-                "gu": [("Noto Sans Gujarati", "NotoSansGujarati"), ("Noto Serif Gujarati", "NotoSerifGujarati")],
-
-                "pa": [("Noto Sans Gurmukhi", "NotoSansGurmukhi"), ("Noto Serif Gurmukhi", "NotoSerifGurmukhi")],
-
-                "or": [("Noto Sans Oriya", "NotoSansOriya"), ("Noto Serif Oriya", "NotoSerifOriya")],
-
-            }
-
-            
-
-            fonts_to_load = font_file_mapping.get(lang_code, [])
-
-            font_faces = []
-
-            for family_name, file_prefix in fonts_to_load:
-
-                font_faces.append(f"""
-
-                @font-face {{
-
-                    font-family: '{family_name}'; font-style: normal; font-weight: 400;
-
-                    src: url('file://{font_dir}/{file_prefix}-Regular.ttf') format('truetype');
-
-                }}
-
-                @font-face {{
-
-                    font-family: '{family_name}'; font-style: normal; font-weight: 700;
-
-                    src: url('file://{font_dir}/{file_prefix}-Bold.ttf') format('truetype');
-
-                }}
-
-                """)
-
-            
-
-            local_fonts_css = f"""
-
-            <style id="local-fonts-enforcer">
-
-                {''.join(font_faces)}
-
-            </style>
-
-            """
+            local_fonts_css = _get_cached_local_fonts_css(lang_code)
 
             
 
@@ -1168,19 +1163,13 @@ class RenderService:
 
 
         if is_pattern_b:
-
-            try:
-
-                debug_path = os.path.join(os.path.dirname(__file__), "debug_last_render.html")
-
-                with open(debug_path, "w", encoding="utf-8") as f:
-
-                    f.write(html)
-
-            except Exception:
-
-                pass
-
+            if os.getenv("SAVE_DEBUG_RENDER_HTML") == "1":
+                try:
+                    debug_path = os.path.join(os.path.dirname(__file__), "debug_last_render.html")
+                    with open(debug_path, "w", encoding="utf-8") as f:
+                        f.write(html)
+                except Exception:
+                    pass
             return html
 
 
@@ -3642,21 +3631,14 @@ class RenderService:
 
 
 
-        # ── SAVE DEBUG HTML ──────────────────────────────────────────────────
-
-        try:
-
-            debug_path = os.path.join(os.path.dirname(__file__), "debug_last_render.html")
-
-            with open(debug_path, "w", encoding="utf-8") as f:
-
-                f.write(html)
-
-        except Exception as e:
-
-            print(f"[DEBUG] Could not save debug HTML: {e}")
-
-            sys.stdout.flush()
+        if os.getenv("SAVE_DEBUG_RENDER_HTML") == "1":
+            try:
+                debug_path = os.path.join(os.path.dirname(__file__), "debug_last_render.html")
+                with open(debug_path, "w", encoding="utf-8") as f:
+                    f.write(html)
+            except Exception as e:
+                print(f"[DEBUG] Could not save debug HTML: {e}")
+                sys.stdout.flush()
 
 
 
@@ -3714,31 +3696,21 @@ class RenderService:
 
                 
 
-                # 2. Find the actual content, ignoring the bottom border region
-
+                # 2. Find the actual content row in native C (avoids holding Python GIL during per-pixel loops)
                 last_content_row = 0
-
                 margin_x = max(15, int(width * 0.02))
-
-                for y in range(height - border_height - 1, -1, -1):
-
-                    has_content = False
-
-                    for x in range(margin_x, width - margin_x, 2): 
-
-                        r, g, b = pixels[x, y]
-
-                        if not is_bg(r, g, b):
-
-                            has_content = True
-
-                            break
-
-                    if has_content:
-
-                        last_content_row = y
-
-                        break
+                scan_bottom = height - border_height
+                if scan_bottom > 0 and width - margin_x > margin_x:
+                    from PIL import ImageChops
+                    region = img_rgb.crop((margin_x, 0, width - margin_x, scan_bottom))
+                    r_ch, g_ch, b_ch = region.split()
+                    mr = r_ch.point(lambda v: 255 if v < 235 else 0)
+                    mg = g_ch.point(lambda v: 255 if v < 235 else 0)
+                    mb = b_ch.point(lambda v: 255 if v < 220 else 0)
+                    mask = ImageChops.lighter(ImageChops.lighter(mr, mg), mb)
+                    bbox = mask.getbbox()
+                    if bbox:
+                        last_content_row = bbox[3] - 1
 
                 
 
@@ -3768,7 +3740,7 @@ class RenderService:
 
                     new_img.paste(bottom_part, (0, whitespace_start))
 
-                    new_img.save(image_path, "PNG", optimize=True)
+                    new_img.save(image_path, "PNG", compress_level=4)
 
                     return new_height
 
@@ -3784,580 +3756,370 @@ class RenderService:
 
 
 
-    async def generate_clipping_assets(self, html_content: str, png_path: str | None = None, pdf_path: str | None = None, overlay_png_path: str | None = None):
+    def _ensure_pw_loop(self) -> asyncio.AbstractEventLoop:
+        pid = os.getpid()
+        with self._pw_thread_lock:
+            if (
+                self._pw_loop is not None
+                and self._pw_pid == pid
+                and self._pw_thread is not None
+                and self._pw_thread.is_alive()
+            ):
+                return self._pw_loop
 
-        """Uses Playwright to render HTML and take both a PNG screenshot and/or a PDF print."""
+            ready_evt = threading.Event()
+            holder: Dict[str, Any] = {}
 
-        loop = asyncio.get_running_loop()
+            def _loop_worker():
+                if sys.platform == "win32":
+                    loop = asyncio.ProactorEventLoop()
+                else:
+                    loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                self._browser_lock = asyncio.Lock()
+                self._page_sem = asyncio.Semaphore(self._max_concurrent_pages)
+                self._pw_driver = None
+                self._browser = None
+                self._active_pages = 0
+                self._total_renders = 0
+                ready_evt.set()
+                loop.run_forever()
 
-        await loop.run_in_executor(None, _RENDER_PROCESS_LOCK.acquire)
+            t = threading.Thread(target=_loop_worker, name=f"playwright-worker-{pid}", daemon=True)
+            t.start()
+            ready_evt.wait(timeout=10.0)
+            self._pw_loop = holder["loop"]
+            self._pw_thread = t
+            self._pw_pid = pid
+            return self._pw_loop
 
+    def _build_chromium_launch_kwargs(self) -> Dict[str, Any]:
+        chrome_path = _get_chromium_executable()
+        launch_kwargs: Dict[str, Any] = {
+            "headless": True,
+            "args": [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--no-zygote",
+                "--js-flags=--max-old-space-size=256",
+                "--disk-cache-size=67108864",
+                "--media-cache-size=16777216",
+                "--disable-site-isolation-trials",
+                "--disable-features=AudioServiceOutOfProcess,IsolateOrigins,site-per-process,Translate,OptimizationHints,BackForwardCache,MediaRouter",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-default-apps",
+                "--disable-sync",
+                "--disable-translate",
+                "--mute-audio",
+            ],
+        }
+        if chrome_path:
+            launch_kwargs["executable_path"] = chrome_path
+        return launch_kwargs
+
+    async def _get_warm_browser(self, force_restart: bool = False):
+        assert self._browser_lock is not None
+        async with self._browser_lock:
+            needs_recycle = (
+                force_restart
+                or self._browser is None
+                or not self._browser.is_connected()
+                or (self._total_renders >= 60 and self._active_pages == 0)
+            )
+            if needs_recycle:
+                if self._browser is not None:
+                    try:
+                        await self._browser.close()
+                    except Exception:
+                        pass
+                    self._browser = None
+                if self._pw_driver is None:
+                    self._pw_driver = await async_playwright().start()
+                self._browser = await self._pw_driver.chromium.launch(**self._build_chromium_launch_kwargs())
+                self._total_renders = 0
+                print(f"[PLAYWRIGHT] Warm Chromium browser ready (PID {os.getpid()})")
+            return self._browser
+
+    async def _render_on_pw_loop(
+        self,
+        html_content: str,
+        png_path: str | None = None,
+        pdf_path: str | None = None,
+        overlay_png_path: str | None = None,
+    ):
+        assert self._page_sem is not None
         try:
+            from core.ssrf import validate_url_for_ssrf
+        except ImportError:
+            validate_url_for_ssrf = None
 
+        async with self._page_sem:
             _log_memory("generate_clipping_assets: Enter")
-
-            chrome_path = _get_chromium_executable()
-
-            launch_kwargs = {
-
-                "headless": True,
-
-                "args": [
-
-                    "--no-sandbox",
-
-                    "--disable-setuid-sandbox",
-
-                    "--disable-dev-shm-usage",
-
-                    "--disable-gpu",
-
-                    "--disable-software-rasterizer",
-
-                    "--no-zygote",
-
-                    "--renderer-process-limit=1",
-
-                    "--single-process",
-
-                    "--in-process-gpu",
-
-                    "--single-process-network-service",
-
-                    "--js-flags=--max-old-space-size=32",
-
-                    "--disk-cache-size=1",
-
-                    "--media-cache-size=1",
-
-                    "--disable-site-isolation-trials",
-
-                    "--disable-features=AudioServiceOutOfProcess,IsolateOrigins,site-per-process,Translate,OptimizationHints,BackForwardCache,MediaRouter",
-
-                    "--disable-extensions",
-
-                    "--disable-background-networking",
-
-                    "--disable-default-apps",
-
-                    "--disable-sync",
-
-                    "--disable-translate",
-
-                    "--mute-audio"
-
-                ],
-
-            }
-
-            if chrome_path: launch_kwargs["executable_path"] = chrome_path
-
-
-
             max_attempts = 2
-
             for attempt in range(max_attempts):
-
-                browser = None
-
                 page = None
-
+                context = None
                 try:
+                    browser = await self._get_warm_browser(force_restart=(attempt > 0))
+                    self._active_pages += 1
+                    self._total_renders += 1
+                    context = await browser.new_context(
+                        viewport={"width": 1060, "height": 1400},
+                        device_scale_factor=1.0,
+                    )
+                    page = await context.new_page()
 
-                    async with async_playwright() as p:
+                    def handle_console(msg):
+                        if "net::ERR_UNKNOWN_URL_SCHEME" in msg.text or "Not allowed to load local resource" in msg.text:
+                            return
+                        print(f"[BROWSER] {msg.type.upper()}: {msg.text}")
 
-                        browser = await p.chromium.launch(**launch_kwargs)
+                    page.on("console", handle_console)
+                    page.set_default_timeout(60000)
 
-                        page = await browser.new_page(viewport={"width": 1060, "height": 1400}, device_scale_factor=1.0)
-
-                        def handle_console(msg):
-
-                            if "net::ERR_UNKNOWN_URL_SCHEME" in msg.text or "Not allowed to load local resource" in msg.text:
-
-                                return
-
-                            print(f"[BROWSER] {msg.type.upper()}: {msg.text}")
-
-                        page.on("console", handle_console)
-
-                        page.set_default_timeout(300000)
-
-
-
-                        # SSRF network interception: prevent Chromium from requesting internal or metadata IPs
-
+                    if validate_url_for_ssrf is not None:
                         async def _block_ssrf_routes(route):
-
                             r_url = route.request.url
-
                             if r_url.startswith("data:") or r_url.startswith("about:"):
-
                                 await route.continue_()
-
                                 return
-
                             try:
-
-                                try:
-
-                                    from core.ssrf import validate_url_for_ssrf
-
-                                except ImportError:
-
-                                    validate_url_for_ssrf = None
-
-                                if validate_url_for_ssrf:
-
-                                    is_safe, reason = validate_url_for_ssrf(r_url)
-
-                                    if not is_safe:
-
-                                        print(f"[SSRF BLOCKED] Chromium request to {r_url} blocked: {reason}")
-
-                                        await route.abort("blockedbyclient")
-
-                                        return
-
+                                is_safe, reason = validate_url_for_ssrf(r_url)
+                                if not is_safe:
+                                    print(f"[SSRF BLOCKED] Chromium request to {r_url} blocked: {reason}")
+                                    await route.abort("blockedbyclient")
+                                    return
                             except Exception:
-
                                 pass
-
                             await route.continue_()
-
-
 
                         await page.route("**/*", _block_ssrf_routes)
 
-
-
-                        if html_content.startswith("http"):
-
-                            await page.goto(html_content, wait_until="domcontentloaded", timeout=300000)
-
-                        else:
-
-                            await page.set_content(html_content, wait_until="domcontentloaded", timeout=300000)
-
-
-
-                        try:
-
-                            await page.add_style_tag(content="""
-
-                                * {
-
-                                    -webkit-font-smoothing: antialiased !important;
-
-                                    -moz-osx-font-smoothing: grayscale !important;
-
-                                    text-rendering: optimizeLegibility !important;
-
-                                }
-
-                                img, .featured-image, .article-image, .logo-img, svg, canvas, picture {
-
-                                    image-rendering: -webkit-optimize-contrast !important;
-
-                                    image-rendering: high-quality !important;
-
-                                    image-rendering: smooth !important;
-
-                                    filter: none !important;
-
-                                    mix-blend-mode: normal !important;
-
-                                    max-width: 100% !important;
-
-                                }
-
-                            """)
-
-                        except Exception:
-
-                            pass
-
-
-
-                        try:
-
-                            await page.evaluate("Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), new Promise(r => setTimeout(r, 2000))])")
-
-                        except Exception:
-
-                            pass
-
-
-
-                        has_compositor = await page.evaluate("!!document.getElementById('compositor-canvas')")
-
-                        if has_compositor:
-
-                            for wait_i in range(40):
-
-                                is_done = await page.evaluate("window.__LAYOUT_DONE__ === true")
-
-                                print(f"[DEBUG LAYOUT POLL {wait_i}] is_done = {is_done}")
-
-                                if is_done:
-
-                                    break
-
-                                await asyncio.sleep(0.25)
-
-                        else:
-
-                            for wait_i in range(12):
-
-                                is_done = await page.evaluate("typeof window.__LAYOUT_DONE__ === 'undefined' ? true : window.__LAYOUT_DONE__ === true")
-
-                                print(f"[DEBUG LAYOUT POLL {wait_i}] is_done = {is_done}")
-
-                                if is_done:
-
-                                    break
-
-                                await asyncio.sleep(0.25)
-
-
-
-
-
-
-
-                        try:
-
-                            await page.evaluate("""() => {
-
-                                const imgs = Array.from(document.querySelectorAll('img'));
-
-                                return Promise.all(imgs.map(img => {
-
-                                    if (img.complete && img.naturalWidth > 0) return Promise.resolve();
-
-                                    return new Promise(resolve => {
-
-                                        img.addEventListener('load', () => resolve(), { once: true });
-
-                                        img.addEventListener('error', () => {
-
-                                            console.warn('[IMG FAILED TO LOAD]', img.src);
-
-                                            resolve();
-
-                                        }, { once: true });
-
-                                        setTimeout(resolve, 8000);
-
-                                    });
-
-                                }));
-
-                            }""")
-
-                        except Exception as img_eval_err:
-
-                            print(f"[IMAGE WAIT WARN] {img_eval_err}")
-
-
-
-                        try:
-
-                            await page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
-
-                        except Exception:
-
-                            pass
-
-
-
-                        layout_info = await page.evaluate("""() => {
-
-                            const canvas = document.getElementById('compositor-canvas');
-
-                            const cont = document.querySelector('.newspaper-container');
-
-                            
-
-                            if (canvas && cont) {
-
-                                // Find the absolute lowest point of any content in the canvas
-
-                                let realMaxY = 0;
-
-                                const computedAttr = canvas.getAttribute('data-computed-height');
-
-                                if (computedAttr) {
-
-                                    realMaxY = parseFloat(computedAttr);
-
-                                } else {
-
-                                    canvas.querySelectorAll('img, p, .image-caption, .nc-image-caption').forEach(el => {
-
-                                        const rect = el.getBoundingClientRect();
-
-                                        const canvasRect = canvas.getBoundingClientRect();
-
-                                        const bottom = rect.bottom - canvasRect.top;
-
-                                        if (bottom > realMaxY) {
-
-                                            realMaxY = bottom;
-
-                                        }
-
-                                    });
-
-                                }
-
-                                
-
-                                if (realMaxY > 0) {
-
-                                    canvas.style.setProperty('flex', 'none', 'important');
-
-                                    canvas.style.setProperty('height', (realMaxY + 4) + 'px', 'important');
-
-                                    canvas.style.setProperty('min-height', '0px', 'important');
-
-                                    canvas.style.setProperty('max-height', (realMaxY + 4) + 'px', 'important');
-
-                                }
-
-                                
-
-                                const customFooter = cont.querySelector('.rti-custom-footer');
-
-                                if (!customFooter) {
-
-                                    cont.style.setProperty('padding-bottom', '0px', 'important');
-
-                                }
-
-                                cont.style.setProperty('min-height', '0px', 'important');
-
-                                cont.style.setProperty('margin-bottom', '0px', 'important');
-
-                                
-
-                                // AGGRESSIVE SHRINK WRAP: Force container height to match bottom of content + borders
-
-                                const bottomTarget = customFooter || canvas;
-
-                                const targetBottom = bottomTarget.getBoundingClientRect().bottom;
-
-                                const contTop = cont.getBoundingClientRect().top;
-
-                                const contStyle = window.getComputedStyle(cont);
-
-                                const padBottom = customFooter ? 15 : parseFloat(contStyle.paddingBottom || '0');
-
-                                const borderBottom = parseFloat(contStyle.borderBottomWidth || '0');
-
-                                const exactHeight = Math.ceil(targetBottom - contTop + padBottom + borderBottom + 6);
-
-                                cont.style.setProperty('height', exactHeight + 'px', 'important');
-
-                                cont.style.setProperty('max-height', exactHeight + 'px', 'important');
-
+                    if html_content.startswith("http"):
+                        await page.goto(html_content, wait_until="domcontentloaded", timeout=45000)
+                    else:
+                        await page.set_content(html_content, wait_until="domcontentloaded", timeout=45000)
+
+                    try:
+                        await page.add_style_tag(content="""
+                            * {
+                                -webkit-font-smoothing: antialiased !important;
+                                -moz-osx-font-smoothing: grayscale !important;
+                                text-rendering: optimizeLegibility !important;
                             }
-
-
-
-                            // Wait for any final reflows
-
-                            const finalCont = document.querySelector('.newspaper-container');
-
-                            if (finalCont) {
-
-                                // As per requirements: "finalHeight = wrapper.getBoundingClientRect().height + bottomPadding"
-
-                                const finalRect = finalCont.getBoundingClientRect();
-
-                                const finalHeight = Math.ceil(finalRect.height);
-
-                                
-
-                                // Apply the final exact calculated height to the container
-
-                                finalCont.style.setProperty('height', finalHeight + 'px', 'important');
-
-                                finalCont.style.setProperty('max-height', finalHeight + 'px', 'important');
-
-                                
-
-                                let heroBox = null;
-
-                                const heroImg = document.querySelector('.hero-img') || document.querySelector('#compositor-canvas img') || document.querySelector('.featured-image img, .article-image img');
-
-                                if (heroImg) {
-
-                                    const rect = heroImg.getBoundingClientRect();
-
-                                    const contRect = finalCont.getBoundingClientRect();
-
-                                    heroBox = {
-
-                                        x: Math.round(rect.left - contRect.left),
-
-                                        y: Math.round(rect.top - contRect.top),
-
-                                        width: Math.round(rect.width),
-
-                                        height: Math.round(rect.height)
-
-                                    };
-
-                                }
-
-
-
-                                let overlayBox = null;
-
-                                const overlayEl = document.querySelector('.image-overlay');
-
-                                if (overlayEl) {
-
-                                    const orect = overlayEl.getBoundingClientRect();
-
-                                    const contRect = finalCont.getBoundingClientRect();
-
-                                    overlayBox = {
-
-                                        x: Math.round(orect.left - contRect.left),
-
-                                        y: Math.round(orect.top - contRect.top),
-
-                                        width: Math.round(orect.width),
-
-                                        height: Math.round(orect.height)
-
-                                    };
-
-                                }
-
-                                
-
-                                return { width: Math.ceil(finalRect.width), height: finalHeight, heroBox: heroBox, overlayBox: overlayBox };
-
+                            img, .featured-image, .article-image, .logo-img, svg, canvas, picture {
+                                image-rendering: -webkit-optimize-contrast !important;
+                                image-rendering: high-quality !important;
+                                image-rendering: smooth !important;
+                                filter: none !important;
+                                mix-blend-mode: normal !important;
+                                max-width: 100% !important;
                             }
+                        """)
+                    except Exception:
+                        pass
 
-
-
-                            return { width: 1200, height: document.documentElement.scrollHeight, heroBox: null, overlayBox: null };
-
+                    # Wait concurrently for images (max 3.5s) and fonts (max 1.2s) in a single JS call
+                    try:
+                        await page.evaluate("""() => {
+                            const imgs = Array.from(document.querySelectorAll('img'));
+                            const imgWait = Promise.all(imgs.map(img => {
+                                if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+                                return new Promise(resolve => {
+                                    img.addEventListener('load', () => resolve(), { once: true });
+                                    img.addEventListener('error', () => resolve(), { once: true });
+                                    setTimeout(resolve, 3500);
+                                });
+                            }));
+                            const fontWait = (document.fonts && document.fonts.ready)
+                                ? Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1200))])
+                                : Promise.resolve();
+                            return Promise.all([imgWait, fontWait]);
                         }""")
+                    except Exception as img_eval_err:
+                        print(f"[IMAGE/FONT WAIT WARN] {img_eval_err}")
 
-                        
+                    has_compositor = await page.evaluate("!!document.getElementById('compositor-canvas')")
+                    try:
+                        if has_compositor:
+                            await page.wait_for_function(
+                                "() => window.__LAYOUT_DONE__ === true",
+                                polling=25,
+                                timeout=6000,
+                            )
+                        else:
+                            await page.wait_for_function(
+                                "() => typeof window.__LAYOUT_DONE__ === 'undefined' ? true : window.__LAYOUT_DONE__ === true",
+                                polling=25,
+                                timeout=3000,
+                            )
+                    except Exception:
+                        pass
 
-                        await page.set_viewport_size({"width": int(layout_info.get("width", 1060) + 50), "height": int(layout_info.get("height", 1600) + 50)})
+                    layout_info = await page.evaluate("""() => {
+                        const canvas = document.getElementById('compositor-canvas');
+                        const cont = document.querySelector('.newspaper-container');
 
+                        if (canvas && cont) {
+                            let realMaxY = 0;
+                            const computedAttr = canvas.getAttribute('data-computed-height');
+                            if (computedAttr) {
+                                realMaxY = parseFloat(computedAttr);
+                            } else {
+                                const canvasRect = canvas.getBoundingClientRect();
+                                canvas.querySelectorAll('img, p, .image-caption, .nc-image-caption').forEach(el => {
+                                    const rect = el.getBoundingClientRect();
+                                    const bottom = rect.bottom - canvasRect.top;
+                                    if (bottom > realMaxY) {
+                                        realMaxY = bottom;
+                                    }
+                                });
+                            }
 
+                            if (realMaxY > 0) {
+                                canvas.style.setProperty('flex', 'none', 'important');
+                                canvas.style.setProperty('height', (realMaxY + 4) + 'px', 'important');
+                                canvas.style.setProperty('min-height', '0px', 'important');
+                                canvas.style.setProperty('max-height', (realMaxY + 4) + 'px', 'important');
+                            }
 
-                        final_h_px = None
+                            const customFooter = cont.querySelector('.rti-custom-footer');
+                            if (!customFooter) {
+                                cont.style.setProperty('padding-bottom', '0px', 'important');
+                            }
+                            cont.style.setProperty('min-height', '0px', 'important');
+                            cont.style.setProperty('margin-bottom', '0px', 'important');
 
-                        if (png_path):
+                            const bottomTarget = customFooter || canvas;
+                            const targetBottom = bottomTarget.getBoundingClientRect().bottom;
+                            const contTop = cont.getBoundingClientRect().top;
+                            const contStyle = window.getComputedStyle(cont);
+                            const padBottom = customFooter ? 15 : parseFloat(contStyle.paddingBottom || '0');
+                            const borderBottom = parseFloat(contStyle.borderBottomWidth || '0');
+                            const exactHeight = Math.ceil(targetBottom - contTop + padBottom + borderBottom + 6);
+                            cont.style.setProperty('height', exactHeight + 'px', 'important');
+                            cont.style.setProperty('max-height', exactHeight + 'px', 'important');
+                        }
 
-                            await page.locator('.newspaper-container').first.screenshot(path=png_path, type="png")
+                        const finalCont = document.querySelector('.newspaper-container');
+                        if (finalCont) {
+                            const finalRect = finalCont.getBoundingClientRect();
+                            const finalHeight = Math.ceil(finalRect.height);
 
-                            final_h_px = self._auto_crop_png(png_path) or layout_info.get('height', 1600)
+                            finalCont.style.setProperty('height', finalHeight + 'px', 'important');
+                            finalCont.style.setProperty('max-height', finalHeight + 'px', 'important');
 
-                            
+                            let heroBox = null;
+                            const heroImg = document.querySelector('.hero-img') || document.querySelector('#compositor-canvas img') || document.querySelector('.featured-image img, .article-image img');
+                            if (heroImg) {
+                                const rect = heroImg.getBoundingClientRect();
+                                const contRect = finalCont.getBoundingClientRect();
+                                heroBox = {
+                                    x: Math.round(rect.left - contRect.left),
+                                    y: Math.round(rect.top - contRect.top),
+                                    width: Math.round(rect.width),
+                                    height: Math.round(rect.height)
+                                };
+                            }
 
-                        if overlay_png_path:
+                            let overlayBox = null;
+                            const overlayEl = document.querySelector('.image-overlay');
+                            if (overlayEl) {
+                                const orect = overlayEl.getBoundingClientRect();
+                                const contRect = finalCont.getBoundingClientRect();
+                                overlayBox = {
+                                    x: Math.round(orect.left - contRect.left),
+                                    y: Math.round(orect.top - contRect.top),
+                                    width: Math.round(orect.width),
+                                    height: Math.round(orect.height)
+                                };
+                            }
 
-                            try:
-                                overlay_loc = page.locator('.image-overlay')
-                                if await overlay_loc.count() > 0:
-                                    # Temporarily make background transparent for pure RGBA overlay capture
-                                    await page.evaluate("""() => {
-                                        document.querySelectorAll('.hero-img').forEach(el => el.style.visibility = 'hidden');
-                                        const hw = document.querySelector('.hero-image-wrapper');
-                                        if (hw) hw.style.background = 'transparent';
-                                        const nc = document.querySelector('.newspaper-container');
-                                        if (nc) nc.style.background = 'transparent';
-                                    }""")
-                                    await overlay_loc.first.screenshot(path=overlay_png_path, omit_background=True)
-                                    # Restore visibility
-                                    await page.evaluate("""() => {
-                                        document.querySelectorAll('.hero-img').forEach(el => el.style.visibility = '');
-                                        const nc = document.querySelector('.newspaper-container');
-                                        if (nc) nc.style.background = '#FFFFFF';
-                                    }""")
-                            except Exception as oe:
-                                print(f"[WARN] Failed to capture overlay png: {oe}")
+                            return { width: Math.ceil(finalRect.width), height: finalHeight, heroBox: heroBox, overlayBox: overlayBox };
+                        }
 
+                        return { width: 1200, height: document.documentElement.scrollHeight, heroBox: null, overlayBox: null };
+                    }""")
 
+                    await page.set_viewport_size({
+                        "width": int(layout_info.get("width", 1060) + 50),
+                        "height": int(layout_info.get("height", 1600) + 50),
+                    })
 
-                        if pdf_path:
+                    final_h_px = None
+                    if png_path:
+                        await page.locator('.newspaper-container').first.screenshot(path=png_path, type="png")
+                        final_h_px = self._auto_crop_png(png_path) or layout_info.get('height', 1600)
 
-                            pdf_h = (final_h_px / 2.0) if final_h_px else layout_info.get('height', 1600)
-
-                            await page.pdf(path=pdf_path, width=f"{layout_info.get('width', 1060)/96.0}in", height=f"{(pdf_h+15)/96.0}in", print_background=True, margin={"top": "0px", "right": "0px", "bottom": "0px", "left": "0px"})
-
-
-
+                    if overlay_png_path:
                         try:
+                            overlay_loc = page.locator('.image-overlay')
+                            if await overlay_loc.count() > 0:
+                                await page.evaluate("""() => {
+                                    document.querySelectorAll('.hero-img').forEach(el => el.style.visibility = 'hidden');
+                                    const hw = document.querySelector('.hero-image-wrapper');
+                                    if (hw) hw.style.background = 'transparent';
+                                    const nc = document.querySelector('.newspaper-container');
+                                    if (nc) nc.style.background = 'transparent';
+                                }""")
+                                await overlay_loc.first.screenshot(path=overlay_png_path, omit_background=True)
+                                await page.evaluate("""() => {
+                                    document.querySelectorAll('.hero-img').forEach(el => el.style.visibility = '');
+                                    const nc = document.querySelector('.newspaper-container');
+                                    if (nc) nc.style.background = '#FFFFFF';
+                                }""")
+                        except Exception as oe:
+                            print(f"[WARN] Failed to capture overlay png: {oe}")
 
-                            if page: await page.close()
+                    if pdf_path:
+                        pdf_h = (final_h_px / 2.0) if final_h_px else layout_info.get('height', 1600)
+                        await page.pdf(
+                            path=pdf_path,
+                            width=f"{layout_info.get('width', 1060)/96.0}in",
+                            height=f"{(pdf_h+15)/96.0}in",
+                            print_background=True,
+                            margin={"top": "0px", "right": "0px", "bottom": "0px", "left": "0px"},
+                        )
 
-                        except Exception:
-
-                            pass
-
-                        try:
-
-                            if browser: await browser.close()
-
-                        except Exception:
-
-                            pass
-
-                        gc.collect()
-
-                        return layout_info.get("heroBox"), layout_info.get("overlayBox")
-
-                except Exception as e:
-
-                    if attempt == max_attempts - 1: raise
-
+                    return layout_info.get("heroBox"), layout_info.get("overlayBox")
+                except Exception:
+                    if attempt == max_attempts - 1:
+                        raise
                 finally:
-
+                    if self._active_pages > 0:
+                        self._active_pages -= 1
                     try:
-
-                        if page: await page.close()
-
+                        if page:
+                            await page.close()
                     except Exception:
-
+                        pass
+                    try:
+                        if context:
+                            await context.close()
+                    except Exception:
                         pass
 
-                    try:
-
-                        if browser: await browser.close()
-
-                    except Exception:
-
-                        pass
-
-                    gc.collect()
-
-                    try:
-
-                        import ctypes
-
-                        libc = ctypes.CDLL("libc.so.6")
-
-                        libc.malloc_trim(0)
-
-                    except Exception:
-
-                        pass
-
-
-
-        finally:
-
-            _RENDER_PROCESS_LOCK.release()
+    async def generate_clipping_assets(
+        self,
+        html_content: str,
+        png_path: str | None = None,
+        pdf_path: str | None = None,
+        overlay_png_path: str | None = None,
+    ):
+        """Uses a persistent warm Playwright Chromium instance to render PNG and/or PDF fast."""
+        pw_loop = self._ensure_pw_loop()
+        if asyncio.get_running_loop() is pw_loop:
+            return await self._render_on_pw_loop(html_content, png_path, pdf_path, overlay_png_path)
+        fut = asyncio.run_coroutine_threadsafe(
+            self._render_on_pw_loop(html_content, png_path, pdf_path, overlay_png_path),
+            pw_loop,
+        )
+        return await asyncio.wrap_future(fut)
 
 
 

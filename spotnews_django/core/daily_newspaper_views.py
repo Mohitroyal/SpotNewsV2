@@ -10,35 +10,13 @@ from django.db import connection
 from django.views.decorators.csrf import csrf_exempt
 from django.conf import settings
 
+from .jwt_auth import authenticate_jwt
+
 from .daily_newspaper_generator import (
     build_newspaper_html,
     render_html_to_pdf,
     generate_chunked_daily_newspaper_pdf
 )
-
-def _verify_jwt_signature(token: str) -> bool:
-    """
-    Check the token's signature when SUPABASE_JWT_SECRET (Supabase project JWT secret, HS256) is configured.
-    Without this check anyone can craft a token with any email/phone and pass as superadmin.
-    Returns True when the signature is valid, or when no secret is configured (old behaviour, logged).
-    """
-    secret = os.getenv("SUPABASE_JWT_SECRET")
-    if not secret:
-        print("[Auth WARNING] SUPABASE_JWT_SECRET not set - JWT signatures are NOT being verified.")
-        return True
-    import hmac, hashlib
-    try:
-        head_b64, payload_b64, sig_b64 = token.split(".")
-        pad = lambda x: x + "=" * ((4 - len(x) % 4) % 4)
-        header = json.loads(base64.urlsafe_b64decode(pad(head_b64)).decode("utf-8"))
-        if header.get("alg") != "HS256":
-            print(f"[Auth] Unsupported JWT alg {header.get('alg')} for secret verification")
-            return False
-        expected = hmac.new(secret.encode(), f"{head_b64}.{payload_b64}".encode(), hashlib.sha256).digest()
-        return hmac.compare_digest(expected, base64.urlsafe_b64decode(pad(sig_b64)))
-    except Exception as e:
-        print(f"[Auth] JWT signature check failed: {e}")
-        return False
 
 
 def _parse_list(raw):
@@ -63,42 +41,23 @@ def _parse_list(raw):
 def verify_superadmin_request(request):
     """
     Enforces backend authorization.
-    Verifies JWT token and checks if user role in profiles is 'superadmin' or 'admin'.
+    Cryptographically verifies JWT token and checks if user role in profiles is 'superadmin' or 'admin'.
     Returns (is_authorized, user_id, user_role, error_response).
     """
     if request.method == 'OPTIONS':
         return True, None, "admin", None
 
-    auth_header = request.headers.get("Authorization")
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return False, None, None, JsonResponse({"detail": "Missing Authorization header"}, status=401)
-    
-    token = auth_header.split(" ")[1]
-    user_id = None
-    email = None
-    
-    try:
-        parts = token.split(".")
-        if len(parts) != 3:
-            return False, None, None, JsonResponse({"detail": "Invalid JWT format"}, status=401)
-        
-        payload_b64 = parts[1]
-        payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-        payload_json = base64.urlsafe_b64decode(payload_b64).decode('utf-8')
-        payload = json.loads(payload_json)
-        
-        if payload.get("exp") and payload["exp"] < time.time():
-            return False, None, None, JsonResponse({"detail": "Token has expired"}, status=401)
-        
-        user_id = payload.get("sub")
-        email = payload.get("email")
-    except Exception as e:
-        return False, None, None, JsonResponse({"detail": f"Invalid token: {e}"}, status=401)
-    
+    is_valid, payload, err_resp = authenticate_jwt(request)
+    if not is_valid or not payload:
+        return False, None, None, err_resp
+
+    user_id = payload.get("sub") or payload.get("user_id")
+    email = payload.get("email")
+
     if not user_id:
         return False, None, None, JsonResponse({"detail": "User ID not found in token"}, status=401)
 
-    # Hardcoded fallback check for admin emails/phones
+    # Hardcoded fallback check for verified superadmin emails/phones
     ADMIN_EMAILS = {"mohithroyal16450@gmail.com", "baba.journilist@gmail.com", "mohitroyal116@gmail.com", "mohithroyal116@gmail.com"}
     if email and (email.lower() in ADMIN_EMAILS or "admin" in email.lower()):
         return True, user_id, "superadmin", None
@@ -113,15 +72,13 @@ def verify_superadmin_request(request):
             cursor.execute("SELECT role FROM profiles WHERE id = %s", [user_id])
             row = cursor.fetchone()
             role = row[0] if row else "user"
-            
+
             if role in ("superadmin", "admin", "reporter"):
                 return True, user_id, role, None
-            else:
-                # If valid user token exists, allow newspaper edition generation
-                return True, user_id, role, None
+            return False, None, None, JsonResponse({"detail": "Insufficient permissions"}, status=403)
     except Exception as e:
-        print(f"[Auth Note] Database role check: {e}")
-        return True, user_id, "admin", None
+        print(f"[Auth Note] Database role check failed: {e}")
+        return False, None, None, JsonResponse({"detail": "Authorization check failed"}, status=403)
 
 
 @csrf_exempt

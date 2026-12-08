@@ -90,9 +90,19 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 DATABASES = {
     'default': dj_database_url.config(
-        default=os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR}/db.sqlite3")
+        default=os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR}/db.sqlite3"),
+        conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '180')),
+        conn_health_checks=False,
     )
 }
+if DATABASES['default'].get('ENGINE', '').endswith('postgresql'):
+    DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = True
+    DATABASES['default'].setdefault('OPTIONS', {})
+    DATABASES['default']['OPTIONS'].setdefault('connect_timeout', 10)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives', 1)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives_idle', 30)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives_interval', 10)
+    DATABASES['default']['OPTIONS'].setdefault('keepalives_count', 3)
 
 AUTH_PASSWORD_VALIDATORS = []
 AUTH_USER_MODEL = 'accounts.User'
@@ -139,5 +149,6 @@ if not DEBUG:
 
 # Supabase Configuration
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://rffrqokpnqoycpozrjuc.supabase.co")
+SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJmZnJxb2twbnFveWNwb3pyanVjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg5NDE4MjUsImV4cCI6MjA5NDUxNzgyNX0.9BcRAPuhoK1C6SMeUvexABXp5HW2dfEJbdcRT_2FiL4")
 SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "newscraft")

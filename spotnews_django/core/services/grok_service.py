@@ -58,6 +58,37 @@ class GrokService:
 
 
 
+    def format_local(self, content: str, language: str = "te", image_count: int = 1, headline: str = "") -> Dict[str, Any]:
+        """Instant offline/local article structuring without waiting on external LLM APIs."""
+        if not content or not str(content).strip():
+            content = "తాజా వార్తా కథనం మరియు వివరాలు."
+        clean_sum, clean_bps = self._extract_summary_and_bullets(content)
+        sections = [p.strip() for p in content.split("\n\n") if p.strip()] or [content]
+        caption_fallbacks = {
+            "te": ["కార్యక్రమానికి సంబంధించిన ముఖ్య చిత్రం.", "తాజా పరిణామంపై అదనపు దృశ్యం."],
+            "hi": ["इवेंट के मुख्य क्षण की फोटो।", "नवीनतम विकास पर अतिरिक्त दृष्टिकोण।"],
+            "kn": ["ಕಾರ್ಯಕ್ರಮದ ಪ್ರಮುಖ ಕ್ಷಣವನ್ನು ಸೆರೆಹಿಡಿಯುವ ಫೋಟೋ.", "ಇತ್ತೀಚಿನ ಬೆಳವಣಿಗೆಯ ಕುರಿತು ಹೆಚ್ಚುವರಿ ನೋಟ."],
+            "ta": ["நிகழ்வின் முக்கிய தருணத்தை படம்பிடிக்கும் புகைப்படம்.", "சமீபத்திய வளர்ச்சியின் கூடுதல் பார்வை."],
+            "ml": ["ഇവന്റിന്റെ പ്രധാന നിമിഷം പകർത്തുന്ന ഫോട്ടോ.", "സമീപകാല വികസനത്തെക്കുറിച്ചുള്ള അധിക കാഴ്ചപ്പാട്."],
+            "en": ["", ""] if image_count == 2 else ["Photo capturing the key moment of the event.", "Additional perspective on the recent development."]
+        }
+        lang_key = language.lower()
+        reverse_map = {v.lower(): k for k, v in language_map.items()}
+        if lang_key in reverse_map:
+            lang_key = reverse_map[lang_key]
+        caps = caption_fallbacks.get(lang_key, caption_fallbacks["en"])
+        resolved_hl = (headline or "").strip() or (sections[0][:60] + "..." if len(sections[0]) > 60 else sections[0])
+        return {
+            "headline": resolved_hl,
+            "subheadline": "",
+            "sections": sections,
+            "dateline": "",
+            "byline": "",
+            "image_captions": caps,
+            "summary": clean_sum,
+            "bullet_points": clean_bps,
+        }
+
     async def format_article(self, content: str, language: str = "te", image_count: int = 1) -> Dict[str, Any]:
 
         """Formats and structures news article text."""
@@ -140,6 +171,11 @@ class GrokService:
 
 
         self.api_key = (os.getenv("GROK_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
+        if not self.api_key:
+            return self.format_local(content, language, image_count)
+
+        payload["temperature"] = 0.2
+        payload["max_tokens"] = min(2000, max(700, len(content) * 2 + 550))
 
         is_groq = bool(self.api_key and self.api_key.startswith("gsk_"))
         env_model = (os.getenv("GROQ_MODEL") or os.getenv("GROK_MODEL") or "").strip()
@@ -151,130 +187,47 @@ class GrokService:
                 models_to_try = [
                     "llama-3.3-70b-versatile",
                     "llama-3.1-8b-instant",
-                    "llama3-70b-8192",
-                    "llama3-8b-8192",
-                    "mixtral-8x7b-32768",
-                    "gemma2-9b-it",
                 ]
         else:
-            models_to_try = [env_model] if env_model else ["grok-2-latest", "grok-2", "grok-beta"]
+            models_to_try = [env_model] if env_model else ["grok-2-latest"]
 
         normalized = None
-        import asyncio
-        for model in models_to_try:
-            payload["model"] = model
-            url = "https://api.groq.com/openai/v1/chat/completions" if is_groq else self.base_url
-
-            headers = {
-
-                "Authorization": f"Bearer {self.api_key}",
-
-                "Content-Type": "application/json"
-
-            }
-
-            try:
-
-                async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0)) as client:
-
-                    response = await client.post(url, headers=headers, json=payload)
-
+        url = "https://api.groq.com/openai/v1/chat/completions" if is_groq else self.base_url
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.5)) as client:
+            for idx, model in enumerate(models_to_try):
+                payload["model"] = model
+                req_timeout = 6.0 if idx == 0 else 3.8
+                try:
+                    response = await client.post(url, headers=headers, json=payload, timeout=req_timeout)
                     response.raise_for_status()
-
                     result = response.json()
 
-                    
-
                     raw_content = result["choices"][0]["message"]["content"]
-
                     if raw_content.startswith("```"):
-
                         raw_content = raw_content.strip("` \n")
-
                         if raw_content.lower().startswith("json"):
-
                             raw_content = raw_content[4:].strip()
-
                     ai_content = json.loads(raw_content)
-
                     normalized = {k.lower().replace(" ", "_"): v for k, v in ai_content.items()}
-
-                    break # Success!
-
-            except Exception as e:
-
-                err_msg = str(e)
-
-                if hasattr(e, 'response') and e.response is not None:
-
-                    err_msg += f" | {e.response.text[:200]}"
-
-                status_code = getattr(getattr(e, "response", None), "status_code", None)
-                print(f"[WARNING] Model {model} failed (status {status_code}): {err_msg}")
-                if status_code in (401, 403, 404):
+                    break
+                except Exception as e:
+                    err_msg = str(e)
+                    if hasattr(e, 'response') and e.response is not None:
+                        err_msg += f" | {e.response.text[:200]}"
+                    status_code = getattr(getattr(e, "response", None), "status_code", None)
+                    print(f"[WARNING] Model {model} failed (status {status_code}): {err_msg}")
+                    if status_code in (401, 403):
+                        break
                     continue
-
-                await asyncio.sleep(0.3)
 
 
 
         if not normalized:
-
-            # Fallback to local parsing of content if AI calls fail
-
-            clean_sum, clean_bps = self._extract_summary_and_bullets(content)
-
-            sections = [p.strip() for p in content.split("\n\n") if p.strip()] or [content]
-
-            
-
-            caption_fallbacks = {
-
-                "te": ["కార్యక్రమానికి సంబంధించిన ముఖ్య చిత్రం.", "తాజా పరిణామంపై అదనపు దృశ్యం."],
-
-                "hi": ["इवेंट के मुख्य क्षण की फोटो।", "नवीनतम विकास पर अतिरिक्त दृष्टिकोण।"],
-
-                "kn": ["ಕಾರ್ಯಕ್ರಮದ ಪ್ರಮುಖ ಕ್ಷಣವನ್ನು ಸೆರೆಹಿಡಿಯುವ ಫೋಟೋ.", "ಇತ್ತೀಚಿನ ಬೆಳವಣಿಗೆಯ ಕುರಿತು ಹೆಚ್ಚುವರಿ ನೋಟ."],
-
-                "ta": ["நிகழ்வின் முக்கிய தருணத்தை படம்பிடிக்கும் புகைப்படம்.", "சமீபத்திய வளர்ச்சியின் கூடுதல் பார்வை."],
-
-                "ml": ["ഇവന്റിന്റെ പ്രധാന നിമിഷം പകർത്തുന്ന ഫോട്ടോ.", "സമീപകാല വികസനത്തെക്കുറിച്ചുള്ള അധിക കാഴ്ചപ്പാട്."],
-
-                "en": ["", ""] if image_count == 2 else ["Photo capturing the key moment of the event.", "Additional perspective on the recent development."]
-
-            }
-
-            lang_key = language.lower()
-
-            reverse_map = {v.lower(): k for k, v in language_map.items()}
-
-            if lang_key in reverse_map:
-
-                lang_key = reverse_map[lang_key]
-
-            caps = caption_fallbacks.get(lang_key, caption_fallbacks["en"])
-
-
-
-            return {
-
-                "headline": sections[0][:60] + "..." if len(sections[0]) > 60 else sections[0],
-
-                "subheadline": "",
-
-                "sections": sections,
-
-                "dateline": "",
-
-                "byline": "",
-
-                "image_captions": caps,
-
-                "summary": clean_sum,
-
-                "bullet_points": clean_bps
-
-            }
+            return self.format_local(content, language, image_count)
 
 
 

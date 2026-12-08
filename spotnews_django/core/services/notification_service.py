@@ -17,7 +17,7 @@ def get_db_url() -> str:
     return getattr(settings, 'DATABASE_URL', None) or os.getenv('DATABASE_URL') or LIVE_DB_URL
 
 def get_pg_conn():
-    return psycopg2.connect(get_db_url())
+    return psycopg2.connect(get_db_url(), connect_timeout=8)
 
 _firebase_app = None
 
@@ -72,13 +72,13 @@ def get_firebase_app():
             logger.error("Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON env var: %s", e)
 
     # 3. Fallback to Supabase Database (public.app_config table)
+    conn = None
     try:
         import json
         conn = get_pg_conn()
         cur = conn.cursor()
         cur.execute("SELECT config_value FROM public.app_config WHERE config_key = 'firebase_service_account' LIMIT 1;")
         row = cur.fetchone()
-        conn.close()
         if row and row[0]:
             cred_dict = json.loads(row[0])
             cred = credentials.Certificate(cred_dict)
@@ -88,6 +88,12 @@ def get_firebase_app():
             return _firebase_app
     except Exception as pg_err:
         logger.error("Failed connecting to database for Firebase credentials: %s", pg_err)
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     raise FileNotFoundError("firebase_service_account.json could not be found, FIREBASE_SERVICE_ACCOUNT_JSON env var is not set, and database config is unavailable.")
 
@@ -327,15 +333,21 @@ def _get_all_device_tokens() -> List[str]:
     Fetch all active FCM device tokens from public.device_tokens using direct Postgres connection
     """
     tokens = []
+    conn = None
     try:
         conn = get_pg_conn()
         cur = conn.cursor()
         cur.execute("SELECT DISTINCT token FROM public.device_tokens WHERE token IS NOT NULL AND LENGTH(token) > 10;")
         rows = cur.fetchall()
-        conn.close()
         tokens = [r[0] for r in rows if r[0]]
     except Exception as e:
         logger.error("Error fetching all tokens from PostgreSQL: %s", str(e))
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return tokens
 
 
@@ -392,14 +404,20 @@ def _remove_stale_token(token: str):
     """
     Remove unregistered/stale FCM token from public.device_tokens
     """
+    conn = None
     try:
         conn = get_pg_conn()
         cur = conn.cursor()
         cur.execute("DELETE FROM public.device_tokens WHERE token = %s;", (token,))
         conn.commit()
-        conn.close()
     except Exception as e:
         logger.error("Error deleting stale token: %s", str(e))
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
@@ -412,6 +430,7 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
     failed_count = 0
     events = []
 
+    conn = None
     try:
         conn = get_pg_conn()
         conn.autocommit = False
@@ -438,10 +457,15 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
                     "png_url": r[8],
                 })
         conn.commit()
-        conn.close()
     except Exception as claim_err:
         logger.error("[NotificationWorker] Error claiming events: %s", claim_err)
         return {"processed": 0, "failed": 0, "error": str(claim_err)}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     if not events:
         return {"processed": 0, "failed": 0, "events": []}
@@ -492,6 +516,7 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
                     )
 
                     # Persist in-app notification in public.notifications
+                    conn_notif = None
                     try:
                         conn_notif = get_pg_conn()
                         with conn_notif.cursor() as cur_notif:
@@ -501,9 +526,14 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
                                 ) VALUES (%s, %s, %s, false, 'clipping_approved', %s)
                             """, (user_id, reporter_title, reporter_body, user_email or ''))
                         conn_notif.commit()
-                        conn_notif.close()
                     except Exception as inapp_err:
                         logger.warning("[NotificationWorker] In-app alert insert warning: %s", inapp_err)
+                    finally:
+                        if conn_notif:
+                            try:
+                                conn_notif.close()
+                            except Exception:
+                                pass
 
                 except Exception as rep_err:
                     logger.warning("[NotificationWorker] Reporter notification warning: %s", rep_err)
@@ -519,6 +549,7 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
             logger.error("[NotificationWorker] Exception dispatching event %s: %s", event_id, dispatch_err)
 
         # 3. Update database state
+        conn_up = None
         try:
             conn_up = get_pg_conn()
             with conn_up.cursor() as cur_up:
@@ -541,9 +572,14 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
                     """, (error_msg, event_id))
                     failed_count += 1
             conn_up.commit()
-            conn_up.close()
         except Exception as up_err:
             logger.error("[NotificationWorker] Failed updating event %s status: %s", event_id, up_err)
+        finally:
+            if conn_up:
+                try:
+                    conn_up.close()
+                except Exception:
+                    pass
 
     return {"processed": processed_count, "failed": failed_count, "total": len(events)}
 
