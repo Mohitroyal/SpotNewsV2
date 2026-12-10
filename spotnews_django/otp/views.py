@@ -583,6 +583,51 @@ def verify_otp_api(request):
 def resend_otp_api(request):
     return send_otp_api(request)
 
+def _issue_session_tokens_for_user(
+    user_uuid: str, e164_phone: str, email: str, role: str
+) -> JsonResponse:
+    try:
+        def _load_profile():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT role, email FROM public.profiles WHERE id::text = %s LIMIT 1",
+                    [user_uuid],
+                )
+                return cursor.fetchone()
+
+        prow = _run_otp_db_with_retry(_load_profile)
+        if prow:
+            if prow[0] and str(prow[0]).strip():
+                role = str(prow[0]).strip()
+            if prow[1] and str(prow[1]).strip():
+                email = str(prow[1]).strip()
+        try:
+            def _check_banned():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT COALESCE(is_banned, false) FROM public.profiles WHERE id::text = %s LIMIT 1",
+                        [user_uuid],
+                    )
+                    return cursor.fetchone()
+
+            brow = _run_otp_db_with_retry(_check_banned)
+            if brow and bool(brow[0]):
+                return JsonResponse({"success": False, "detail": "Account is suspended"}, status=403)
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[Session Tokens] Profile lookup note: {e}")
+
+    new_token = _build_jwt_token(user_uuid, e164_phone, email, role)
+    new_refresh = _build_otp_refresh_token(user_uuid, e164_phone, email, role)
+    return JsonResponse({
+        "success": True,
+        "token": new_token,
+        "refresh_token": new_refresh,
+        "token_type": "bearer",
+    })
+
+
 @csrf_exempt
 def refresh_token_api(request):
     if request.method != 'POST':
@@ -624,47 +669,29 @@ def refresh_token_api(request):
     e164_phone = str(payload.get("phone") or "").strip()
     email = str(payload.get("email") or "").strip()
     role = str(payload.get("role") or "user").strip()
+    return _issue_session_tokens_for_user(user_uuid, e164_phone, email, role)
 
-    try:
-        def _load_profile():
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "SELECT role, email FROM public.profiles WHERE id::text = %s LIMIT 1",
-                    [user_uuid],
-                )
-                return cursor.fetchone()
 
-        prow = _run_otp_db_with_retry(_load_profile)
-        if prow:
-            if prow[0] and str(prow[0]).strip():
-                role = str(prow[0]).strip()
-            if prow[1] and str(prow[1]).strip():
-                email = str(prow[1]).strip()
-        try:
-            def _check_banned():
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT COALESCE(is_banned, false) FROM public.profiles WHERE id::text = %s LIMIT 1",
-                        [user_uuid],
-                    )
-                    return cursor.fetchone()
+@csrf_exempt
+def exchange_session_api(request):
+    """Exchange any valid Bearer JWT (e.g. 1-hour Supabase Google/Email JWT) for a long-lived SpotNews session."""
+    if request.method != 'POST':
+        return JsonResponse({"success": False, "detail": "Method not allowed"}, status=405)
 
-            brow = _run_otp_db_with_retry(_check_banned)
-            if brow and bool(brow[0]):
-                return JsonResponse({"success": False, "detail": "Account is suspended"}, status=403)
-        except Exception:
-            pass
-    except Exception as e:
-        logger.warning(f"[OTP Refresh] Profile lookup note: {e}")
+    from core.jwt_auth import authenticate_jwt
 
-    new_token = _build_jwt_token(user_uuid, e164_phone, email, role)
-    new_refresh = _build_otp_refresh_token(user_uuid, e164_phone, email, role)
-    return JsonResponse({
-        "success": True,
-        "token": new_token,
-        "refresh_token": new_refresh,
-        "token_type": "bearer",
-    })
+    is_valid, payload, err_resp = authenticate_jwt(request)
+    if not is_valid or not payload:
+        return err_resp
+
+    user_uuid = str(payload.get("sub") or payload.get("user_id") or "").strip()
+    if not user_uuid:
+        return JsonResponse({"success": False, "detail": "Invalid token subject"}, status=401)
+
+    e164_phone = str(payload.get("phone") or "").strip()
+    email = str(payload.get("email") or "").strip()
+    role = str(payload.get("role") or "user").strip()
+    return _issue_session_tokens_for_user(user_uuid, e164_phone, email, role)
 
 @csrf_exempt
 def logout_api(request):

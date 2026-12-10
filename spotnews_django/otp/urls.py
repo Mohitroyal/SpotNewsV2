@@ -1,5 +1,5 @@
 from django.urls import path
-from .views import send_otp_api, verify_otp_api, resend_otp_api, refresh_token_api, logout_api, me_api, msg91_webhook
+from .views import send_otp_api, verify_otp_api, resend_otp_api, refresh_token_api, exchange_session_api, logout_api, me_api, msg91_webhook
 
 urlpatterns = [
     path('send-otp', send_otp_api, name='send_otp_api'),
@@ -10,6 +10,8 @@ urlpatterns = [
     path('resend-otp/', resend_otp_api),
     path('refresh', refresh_token_api, name='refresh_token_api'),
     path('refresh/', refresh_token_api),
+    path('session', exchange_session_api, name='exchange_session_api'),
+    path('session/', exchange_session_api),
     path('logout', logout_api, name='logout_api'),
     path('logout/', logout_api),
     path('me', me_api, name='me_api'),
