@@ -158,7 +158,14 @@ def _is_registered_reporter_phone(clean_digits: str) -> bool:
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
 
-def _build_jwt_token(user_uuid: str, e164_phone: str, email: str, role: str) -> str:
+def _build_jwt_token(
+    user_uuid: str,
+    e164_phone: str,
+    email: str,
+    role: str,
+    ttl_seconds: int = 180 * 86400,
+    token_use: str = "",
+) -> str:
     from core.jwt_auth import _get_supabase_jwt_secret
     secret_str = (
         _get_supabase_jwt_secret()
@@ -169,18 +176,32 @@ def _build_jwt_token(user_uuid: str, e164_phone: str, email: str, role: str) -> 
     secret = secret_str.encode("utf-8")
     now_ts = int(time.time())
     header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
-    payload = _b64url(json.dumps({
+    claims = {
         "sub": user_uuid,
         "user_id": user_uuid,
         "phone": e164_phone,
         "email": email,
         "role": role,
         "iat": now_ts,
-        "exp": now_ts + 30 * 86400,
-    }, separators=(",", ":")).encode("utf-8"))
+        "exp": now_ts + ttl_seconds,
+    }
+    if token_use:
+        claims["token_use"] = token_use
+    payload = _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{header}.{payload}".encode("ascii")
     sig = _b64url(hmac.new(secret, signing_input, hashlib.sha256).digest())
     return f"{header}.{payload}.{sig}"
+
+
+def _build_otp_refresh_token(user_uuid: str, e164_phone: str, email: str, role: str) -> str:
+    return _build_jwt_token(
+        user_uuid,
+        e164_phone,
+        email,
+        role,
+        ttl_seconds=365 * 86400,
+        token_use="otp_refresh",
+    )
 
 def _resolve_or_create_supabase_user(
     clean_digits: str,
@@ -527,11 +548,13 @@ def verify_otp_api(request):
             )
 
             token_str = _build_jwt_token(resolved_uuid, e164_phone, user_email, user_role)
+            refresh_token_str = _build_otp_refresh_token(resolved_uuid, e164_phone, user_email, user_role)
 
             return JsonResponse({
                 "success": True, 
                 "message": "OTP verified successfully",
                 "token": token_str,
+                "refresh_token": refresh_token_str,
                 "token_type": "bearer",
                 "user": {
                     "id": resolved_uuid,
@@ -559,6 +582,89 @@ def verify_otp_api(request):
 @csrf_exempt
 def resend_otp_api(request):
     return send_otp_api(request)
+
+@csrf_exempt
+def refresh_token_api(request):
+    if request.method != 'POST':
+        return JsonResponse({"success": False, "detail": "Method not allowed"}, status=405)
+
+    import jwt as pyjwt
+    from core.jwt_auth import decode_and_verify_jwt
+
+    raw_refresh = ""
+    try:
+        if request.body:
+            body = json.loads(request.body)
+            raw_refresh = str(body.get("refresh_token") or "").strip()
+    except Exception:
+        raw_refresh = ""
+
+    if not raw_refresh:
+        auth_header = request.headers.get("Authorization") or ""
+        if auth_header.startswith("Bearer "):
+            raw_refresh = auth_header.split(" ", 1)[1].strip()
+
+    if not raw_refresh:
+        return JsonResponse({"success": False, "detail": "Missing refresh_token"}, status=401)
+
+    try:
+        payload = decode_and_verify_jwt(raw_refresh)
+    except pyjwt.ExpiredSignatureError:
+        return JsonResponse({"success": False, "detail": "Refresh token has expired"}, status=401)
+    except pyjwt.InvalidTokenError:
+        return JsonResponse({"success": False, "detail": "Invalid refresh token"}, status=401)
+
+    if str(payload.get("token_use") or "").strip().lower() != "otp_refresh":
+        return JsonResponse({"success": False, "detail": "Invalid token type for refresh"}, status=401)
+
+    user_uuid = str(payload.get("sub") or payload.get("user_id") or "").strip()
+    if not user_uuid:
+        return JsonResponse({"success": False, "detail": "Invalid refresh token subject"}, status=401)
+
+    e164_phone = str(payload.get("phone") or "").strip()
+    email = str(payload.get("email") or "").strip()
+    role = str(payload.get("role") or "user").strip()
+
+    try:
+        def _load_profile():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT role, email FROM public.profiles WHERE id::text = %s LIMIT 1",
+                    [user_uuid],
+                )
+                return cursor.fetchone()
+
+        prow = _run_otp_db_with_retry(_load_profile)
+        if prow:
+            if prow[0] and str(prow[0]).strip():
+                role = str(prow[0]).strip()
+            if prow[1] and str(prow[1]).strip():
+                email = str(prow[1]).strip()
+        try:
+            def _check_banned():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT COALESCE(is_banned, false) FROM public.profiles WHERE id::text = %s LIMIT 1",
+                        [user_uuid],
+                    )
+                    return cursor.fetchone()
+
+            brow = _run_otp_db_with_retry(_check_banned)
+            if brow and bool(brow[0]):
+                return JsonResponse({"success": False, "detail": "Account is suspended"}, status=403)
+        except Exception:
+            pass
+    except Exception as e:
+        logger.warning(f"[OTP Refresh] Profile lookup note: {e}")
+
+    new_token = _build_jwt_token(user_uuid, e164_phone, email, role)
+    new_refresh = _build_otp_refresh_token(user_uuid, e164_phone, email, role)
+    return JsonResponse({
+        "success": True,
+        "token": new_token,
+        "refresh_token": new_refresh,
+        "token_type": "bearer",
+    })
 
 @csrf_exempt
 def logout_api(request):

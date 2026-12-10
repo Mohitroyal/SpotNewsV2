@@ -254,6 +254,9 @@ def authenticate_jwt(
         logger.warning("[Auth] Unexpected JWT verification error: %s", e)
         return False, None, JsonResponse({"detail": "Invalid token"}, status=401)
 
+    if str(payload.get("token_use") or "").strip().lower() == "otp_refresh":
+        return False, None, JsonResponse({"detail": "Refresh token cannot be used as access token"}, status=401)
+
     if str(payload.get("role") or "").strip().lower() == "anon":
         return False, None, JsonResponse({"detail": "Authenticated user token required"}, status=401)
 
