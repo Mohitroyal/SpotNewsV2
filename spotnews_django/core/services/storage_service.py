@@ -122,7 +122,7 @@ class StorageService:
         with self._http_lock:
             if self._http_client is None or self._http_pid != pid or self._http_client.is_closed:
                 self._http_client = httpx.Client(
-                    timeout=httpx.Timeout(25.0, connect=6.0),
+                    timeout=httpx.Timeout(90.0, connect=6.0),
                     limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=45.0),
                 )
                 self._http_pid = pid

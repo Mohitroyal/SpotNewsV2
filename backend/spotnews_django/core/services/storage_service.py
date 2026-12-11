@@ -146,13 +146,7 @@ class StorageService:
         except Exception as e:
             raise Exception(f"Supabase connection/permissions failed for bucket '{self.bucket}': {e}")
 
-    def upload_bytes(
-        self,
-        payload_bytes: bytes,
-        destination_path: str,
-        content_type: Optional[str] = None,
-        timeout_sec: float = 25.0,
-    ) -> str:
+    def upload_bytes(self, payload_bytes: bytes, destination_path: str, content_type: Optional[str] = None) -> str:
         """
         Fast pooled HTTP keep-alive upload directly from memory to Supabase Storage.
         """
@@ -168,7 +162,6 @@ class StorageService:
             "x-upsert": "true",
             "cache-control": "public, max-age=31536000",
         }
-        req_timeout = httpx.Timeout(timeout_sec, connect=8.0)
 
         last_err = None
         for attempt in range(3):
@@ -176,7 +169,7 @@ class StorageService:
                 time.sleep(0.35 * attempt)
             try:
                 client = self._get_http_client()
-                resp = client.post(upload_url, headers=headers, content=payload_bytes, timeout=req_timeout)
+                resp = client.post(upload_url, headers=headers, content=payload_bytes)
                 if resp.status_code >= 400:
                     raise Exception(f"HTTP {resp.status_code}: {resp.text[:160]}")
                 url = _supabase_public_url(destination_path)
@@ -186,74 +179,20 @@ class StorageService:
                 last_err = e
                 self._reset_http_client()
                 print(f"[STORAGE] Supabase upload attempt {attempt + 1} failed: {e}")
-                if "413" in str(e) or "Payload too large" in str(e) or "EntityTooLarge" in str(e):
-                    break
 
         raise Exception(f"Supabase upload failed: {last_err}")
 
     def upload_file(self, file_path: str, destination_path: str, content_type: Optional[str] = None) -> str:
         """
-        Upload a local file to Supabase Storage. Streams files > 8 MB from disk to avoid RAM spikes.
+        Upload a local file to Supabase Storage using the pooled HTTP client.
         """
-        if not self.supabase_url or not self.supabase_key:
-            raise Exception("Supabase credentials missing from configuration")
-
+        with open(file_path, "rb") as f:
+            payload_bytes = f.read()
         resolved_ct = _guess_content_type(destination_path, content_type)
-        file_size = os.path.getsize(file_path)
-
-        if file_size <= 8 * 1024 * 1024:
-            with open(file_path, "rb") as f:
-                payload_bytes = f.read()
-            timeout_sec = 45.0 if resolved_ct.startswith("video/") else 25.0
-            url = self.upload_bytes(payload_bytes, destination_path, resolved_ct, timeout_sec=timeout_sec)
-            if destination_path.startswith("uploads/") and resolved_ct.startswith("image/"):
-                cache_uploaded_image_bytes(url, payload_bytes, resolved_ct)
-            return url
-
-        upload_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{destination_path}"
-        headers = {
-            "apikey": self.supabase_key,
-            "Authorization": f"Bearer {self.supabase_key}",
-            "Content-Type": resolved_ct,
-            "Content-Length": str(file_size),
-            "x-upsert": "true",
-            "cache-control": "public, max-age=31536000",
-        }
-        stream_timeout = httpx.Timeout(180.0, connect=10.0)
-
-        def _file_chunks(path: str, chunk_size: int = 1024 * 1024):
-            with open(path, "rb") as fh:
-                while True:
-                    chunk = fh.read(chunk_size)
-                    if not chunk:
-                        break
-                    yield chunk
-
-        last_err = None
-        for attempt in range(3):
-            if attempt > 0:
-                time.sleep(0.5 * attempt)
-            try:
-                client = self._get_http_client()
-                resp = client.post(
-                    upload_url,
-                    headers=headers,
-                    content=_file_chunks(file_path),
-                    timeout=stream_timeout,
-                )
-                if resp.status_code >= 400:
-                    raise Exception(f"HTTP {resp.status_code}: {resp.text[:160]}")
-                url = _supabase_public_url(destination_path)
-                print(f"[STORAGE] Stream-uploaded {file_size}B to Supabase (attempt {attempt + 1}) -> {url}")
-                return url
-            except Exception as e:
-                last_err = e
-                self._reset_http_client()
-                print(f"[STORAGE] Stream upload attempt {attempt + 1} failed: {e}")
-                if "413" in str(e) or "Payload too large" in str(e) or "EntityTooLarge" in str(e):
-                    break
-
-        raise Exception(f"Supabase upload failed: {last_err}")
+        url = self.upload_bytes(payload_bytes, destination_path, resolved_ct)
+        if destination_path.startswith("uploads/") and resolved_ct.startswith("image/"):
+            cache_uploaded_image_bytes(url, payload_bytes, resolved_ct)
+        return url
 
     def create_signed_url(self, destination_path: str, expires_in: int = 3600) -> str:
         if not self.supabase:

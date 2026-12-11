@@ -558,7 +558,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
             temp_overlay_video = None
 
-            vid_sem_acquired = _VIDEO_FFMPEG_SEMAPHORE.acquire(timeout=180.0)
+            vid_sem_acquired = _VIDEO_FFMPEG_SEMAPHORE.acquire(timeout=300.0)
             try:
                 if not vid_sem_acquired:
                     raise RuntimeError("Video encoder busy timeout")
@@ -589,7 +589,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                 req = urllib.request.Request(video_url, headers={'User-Agent': 'Mozilla/5.0'})
 
-                with urllib.request.urlopen(req, timeout=60) as response, open(temp_video, 'wb') as out_file:
+                with urllib.request.urlopen(req, timeout=120) as response, open(temp_video, 'wb') as out_file:
 
                     import shutil
 
@@ -759,7 +759,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                     "-loop", "1", "-i", temp_bg_video,
 
-                    "-t", "60",
+                    "-t", "120",
 
                     "-i", temp_video,
 
@@ -805,7 +805,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
 
                 ])
 
-                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300)
 
                 
 
