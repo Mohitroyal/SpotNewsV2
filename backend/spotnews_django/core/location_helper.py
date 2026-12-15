@@ -26,8 +26,10 @@ INVALID_LOC_WORDS = {
     'పాఠశాల', 'బడి', 'స్కూల్', 'స్కూల్లో', 'స్కూల్లు', 'డిలిమిటేషన్', 'రిజర్వేషన్లు',
     'మండలం', 'మండల', 'అర్బన్', 'రూరల్', 'స్థాయి',
     'జనవరి', 'ఫిబ్రవరి', 'మార్చి', 'ఏప్రిల్', 'మే', 'జూన్', 'జూలై', 'ఆగస్టు', 'సెప్టెంబర్', 'అక్టోబర్', 'నవంబర్', 'డిసెంబర్', 'నవంబరు', 'డిసెంబరు',
-    # News agency / masthead tokens before colons
+    # News agency / masthead / non-place colon tokens
     'ధృవన్యూస్', 'స్పాట్ న్యూస్', 'స్పాట్', 'న్యూస్', 'ఆర్టిఐ', 'ఎక్స్‌ప్రెస్', 'ఎక్స్ప్రెస్', 'అక్షర కలం', 'ప్రెస్ నోట్',
+    'అంశం', 'సూచన', 'సమాచారం', 'తేదీ', 'తేది', 'హెచ్చరిక', 'విజ్ఞప్తి', 'కారణం', 'ప్రశ్న', 'జవాబు', 'ఫోన్', 'సంప్రదించండి',
+    'వివరణ', 'నివేదిక', 'హెడ్‌లైన్', 'హెడ్లైన్', 'శీర్షిక', 'ఉపశీర్షిక', 'సంపుటి', 'సంచిక', 'వెల',
     # Agriculture / Crops
     'చిక్కుడు', 'వరి', 'పత్తి', 'మిర్చి', 'మొక్కజొన్న', 'వేరుశనగ', 'పంట', 'పంటలు', 'సాగు', 'పురుగులు', 'చర్యలు',
     'వనరుల', 'జలవనరుల', 'కార్యాలయాల', 'సమస్యల', 'అధికారుల', 'ప్రజల', 'గ్రామస్తుల',
@@ -36,9 +38,9 @@ INVALID_LOC_WORDS = {
     'పోలీసులు', 'వైద్యులు', 'డాక్టర్', 'నాయకులు', 'సిబ్బంది', 'ప్రజలు', 'రైతులు', 'విద్యార్థులు', 'యువకుడు', 'యువతి', 'మహిళ', 'వ్యక్తి',
     'బాధితుడు', 'నిందితుడు', 'ఆయన', 'ఆమె', 'వారు', 'వీరు', 'వీరి', 'వారి', 'నా', 'మా', 'తమ', 'తన', 'ఎవరి', 'అతని', 'ఇతని',
     'ఇలాంటి', 'ఇందు', 'అందు', 'ఈ', 'ఆ', 'సదరు', 'స్థానిక', 'మేజర్', 'గ్రామ', 'పార్టీ', 'కుటుంబం', 'కమిటీ', 'ప్రభుత్వ', 'ప్రతి', 'ప్రముఖ',
-    # Administrative
+    # Administrative / non-place English prefixes
     'all', 'all districts', 'all mandals', 'rti express', 'toll', 'toll gate', 'toll plaza', 'update', 'breaking', 'news', 'district', 'state', 'today', 'yesterday',
-    'ward', 'place', 'city', 'town',
+    'ward', 'place', 'city', 'town', 'note', 'subject', 'date', 'time', 'alert', 'warning', 'info', 'information', 'headline', 'subheadline', 'title', 'summary', 'report', 'contact', 'phone', 'source', 'credit', 'photo', 'video', 'caption', 'telangana', 'andhra', 'india',
     'నిర్వహణ', 'నిర్వహణలో', 'ఆధ్వర్యంలో', 'అన్ని', 'అన్ని జిల్లాలు', 'అన్ని మండలాలు', 'ఆంధ్రప్రదేశ్', 'తెలంగాణ', 'భారత్'
 }
 
@@ -83,6 +85,82 @@ def _clean_dateline_place(raw):
     t = re.sub(r'\s+జిల్లా$', '', t)
     return re.sub(r'\s+', ' ', t).strip()
 
+TELUGU_CHAR = r'[A-Za-z0-9\u0C00-\u0C7F\u200C\u200D]'
+MONTHS_RE = r'(?:నవంబర్|డిసెంబర్|జనవరి|ఫిబ్రవరి|మార్చి|ఏప్రిల్|మే|జూన్|జూలై|ఆగస్టు|సెప్టెంబర్|అక్టోబర్|నవంబరు|డిసెంబరు)'
+
+
+def _strip_leading_headings(body_raw, headline='', subheadline=''):
+    """Strip repeated headline/subheadline & leading punctuation/bullets from opening text."""
+    text = re.sub(r'\s+', ' ', re.sub(r'[*•]+', ' ', body_raw)).strip()
+    for prefix in (headline, subheadline):
+        if not prefix:
+            continue
+        clean_p = re.sub(r'\s+', ' ', re.sub(r'[*•]+', ' ', prefix)).strip()
+        if len(clean_p) >= 6 and text.startswith(clean_p):
+            text = re.sub(r'^[\s:–—\-.,!]+', '', text[len(clean_p):]).strip()
+    return re.sub(r'^[\s"\'‘“•*]+', '', text).strip()
+
+
+def _extract_opening_dateline(lead_window):
+    """Extract an explicit place dateline written at the start of the news body."""
+    if not lead_window:
+        return None
+
+    sthalam = re.search(r'^\s*స్థలం\s*[:–—\-]\s*([^,.\n:]{2,30})', lead_window, re.I)
+    if sthalam:
+        cleaned = _clean_dateline_place(sthalam.group(1))
+        if is_valid_loc(cleaned):
+            return cleaned
+
+    slash_dt = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,20}(?:\s+జిల్లా)?\s*/\s*' + TELUGU_CHAR + r'{2,20})\s*[:–—\-]', lead_window)
+    if slash_dt:
+        cleaned = _clean_dateline_place(slash_dt.group(1))
+        if cleaned and cleaned.lower() not in INVALID_LOC_WORDS:
+            return cleaned
+
+    dated_press = re.search(r'^\s*\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\s*[|,–—\-]+\s*(' + TELUGU_CHAR + r'{2,24})', lead_window)
+    if dated_press and is_valid_loc(dated_press.group(1)):
+        return dated_press.group(1).strip()
+
+    dist_then_place = re.search(
+        r'^(?:' + TELUGU_CHAR + r'{2,24}\s+){1,2}జిల్లా\s*[,\s]+(' + TELUGU_CHAR + r'{2,24})(?:\s+(?:మండలం|అర్బన్|రూరల్|టౌన్))?(?:\s*,\s*(' + TELUGU_CHAR + r'{2,24}))?\s*(?:[,\s]+(?:' + MONTHS_RE + r'|స్పాట్\s*న్యూస్|ఆర్టిఐ|ఆర్\s*టి\s*ఐ)|[:–—\-])',
+        lead_window,
+    )
+    if dist_then_place:
+        place2 = dist_then_place.group(2)
+        place1 = dist_then_place.group(1)
+        if place2 and is_valid_loc(place2):
+            return place2.strip()
+        if place1 and is_valid_loc(place1):
+            return place1.strip()
+
+    paren = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24}\s*\([A-Za-z0-9\u0C00-\u0C7F\u200C\u200D\s]{2,28}\))\s*[:–—\-]', lead_window)
+    if paren and is_valid_loc(paren.group(1)):
+        return paren.group(1).strip()
+
+    dist_colon = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,22})\s+జిల్లా\s*[:–—\-]', lead_window)
+    if dist_colon and is_valid_loc(dist_colon.group(1)):
+        return dist_colon.group(1).strip()
+
+    simple = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*[:–—\-]', lead_window)
+    if simple and is_valid_loc(simple.group(1)):
+        return simple.group(1).strip()
+
+    anchored_date_loc = re.search(
+        r'^\s*(' + TELUGU_CHAR + r'{2,24})(?:\s+(?:మండలం|అర్బన్|రూరల్|టౌన్|జిల్లా))?\s*(?:[,:]\s*|\s+)' + MONTHS_RE + r'\s*\d{1,2}',
+        lead_window,
+        re.I,
+    )
+    if anchored_date_loc and not anchored_date_loc.group(1).strip().endswith('లో') and is_valid_loc(anchored_date_loc.group(1)):
+        return anchored_date_loc.group(1).strip()
+
+    staffer = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s+(?:జిల్లా\s+స్టాఫర్|స్టాఫ్\s*రిపోర్టర్|విలేకరి|ప్రతినిధి|బ్యూరో)', lead_window, re.I)
+    if staffer and is_valid_loc(staffer.group(1)):
+        return staffer.group(1).strip()
+
+    return None
+
+
 def extract_exact_location(data):
     cl = data.get('custom_layout') or {}
     if isinstance(cl, str):
@@ -92,7 +170,35 @@ def extract_exact_location(data):
         except Exception:
             cl = {}
 
-    # 1. Direct candidate fields (reporter pinpoint/mandal/exact_location)
+    headline = clean_html(data.get('headline') or cl.get('headline') or '')
+    subheadline = clean_html(data.get('subheadline') or cl.get('subheadline') or '')
+    sections_raw = data.get('sections') or cl.get('sections')
+    sections_joined = ' '.join(str(s) for s in sections_raw if s) if isinstance(sections_raw, list) else ''
+    raw_body = clean_html(
+        data.get('article_content')
+        or cl.get('articleContent')
+        or cl.get('article_content')
+        or data.get('content')
+        or data.get('article_text')
+        or data.get('raw_content')
+        or sections_joined
+        or ''
+    )
+
+    body_for_dateline = _strip_leading_headings(raw_body, headline, subheadline)
+
+    # 1. Explicit opening story dateline written by the reporter (e.g. "పెనుకొండ : ...")
+    if body_for_dateline:
+        dateline_loc = _extract_opening_dateline(body_for_dateline[:280])
+        if dateline_loc:
+            return dateline_loc
+
+    # Explicit dateline field if present
+    explicit_dt = cl.get('dateline') or data.get('dateline')
+    if explicit_dt and isinstance(explicit_dt, str) and is_valid_loc(explicit_dt.strip()):
+        return explicit_dt.strip()
+
+    # 2. Direct candidate fields (reporter GPS pinpoint / mandal / exact_location)
     candidates = [
         data.get('reporter_pinpoint'), cl.get('reporter_pinpoint'),
         data.get('pinpoint'), cl.get('pinpoint'),
@@ -112,70 +218,21 @@ def extract_exact_location(data):
             if is_valid_loc(t):
                 return t
 
-    # 2. Reporter's saved district on the clipping before scanning article body
+    # 3. Reporter's saved district on the clipping before falling back to body guesses
     dist = data.get('reporter_district') or cl.get('reporter_district') or data.get('district') or cl.get('district')
     if dist and isinstance(dist, str) and is_valid_loc(dist.strip()):
         return dist.strip()
 
-    headline = clean_html(data.get('headline') or cl.get('headline') or '')
-    subheadline = clean_html(data.get('subheadline') or cl.get('subheadline') or '')
-    raw_body = clean_html(data.get('article_content') or cl.get('articleContent') or cl.get('article_content') or data.get('content') or '')
     body_text = f'{subheadline} {raw_body}' if subheadline and not raw_body.startswith(subheadline) else raw_body
+    body_scan = _strip_leading_headings(body_text, headline)
 
-    body_for_dateline = re.sub(r'\s+', ' ', re.sub(r'[*•]+', ' ', body_text)).strip()
-    if headline:
-        clean_hl = re.sub(r'\s+', ' ', re.sub(r'[*•]+', ' ', headline)).strip()
-        if len(clean_hl) >= 6 and body_for_dateline.startswith(clean_hl):
-            body_for_dateline = re.sub(r'^[\s:–—\-.,!]+', '', body_for_dateline[len(clean_hl):]).strip()
-
-    TELUGU_CHAR = r'[A-Za-z0-9\u0C00-\u0C7F\u200C\u200D]'
-    MONTHS_RE = r'(?:నవంబర్|డిసెంబర్|జనవరి|ఫిబ్రవరి|మార్చి|ఏప్రిల్|మే|జూన్|జూలై|ఆగస్టు|సెప్టెంబర్|అక్టోబర్|నవంబరు|డిసెంబరు)'
-
-    # 2. High-precision extraction from opening dateline
-    if body_for_dateline:
-        lead_window = body_for_dateline[:280]
-
-        sthalam = re.search(r'^\s*స్థలం\s*[:–—\-]\s*([^,.\n:]{2,30})', lead_window, re.I)
-        if sthalam:
-            cleaned = _clean_dateline_place(sthalam.group(1))
-            if is_valid_loc(cleaned):
-                return cleaned
-
-        slash_dt = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,20}(?:\s+జిల్లా)?\s*/\s*' + TELUGU_CHAR + r'{2,20})\s*[:–—\-]', lead_window)
-        if slash_dt:
-            cleaned = _clean_dateline_place(slash_dt.group(1))
-            if cleaned and cleaned.lower() not in INVALID_LOC_WORDS:
-                return cleaned
-
-        dated_press = re.search(r'^\s*\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\s*[|,–—\-]+\s*(' + TELUGU_CHAR + r'{2,24})', lead_window)
-        if dated_press and is_valid_loc(dated_press.group(1)):
-            return dated_press.group(1).strip()
-
-        dist_then_place = re.search(r'జిల్లా\s*[,\s]+(' + TELUGU_CHAR + r'{2,24})(?:\s+(?:మండలం|అర్బన్|రూరల్|టౌన్))?\s*(?:[,\s]+(?:' + MONTHS_RE + r'|స్పాట్\s*న్యూస్|ఆర్టిఐ|ఆర్\s*టి\s*ఐ)|[:–—\-])', lead_window)
-        if dist_then_place and is_valid_loc(dist_then_place.group(1)):
-            return dist_then_place.group(1).strip()
-
-        paren = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24}\s*\([A-Za-z0-9\u0C00-\u0C7F\u200C\u200D\s]{2,28}\))\s*[:–—\-]', lead_window)
-        if paren and is_valid_loc(paren.group(1)):
-            return paren.group(1).strip()
-
-        dist_colon = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,22})\s+జిల్లా\s*[:–—\-]', lead_window)
-        if dist_colon and is_valid_loc(dist_colon.group(1)):
-            return dist_colon.group(1).strip()
-
-        simple = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*[:–—\-]', lead_window)
-        if simple and is_valid_loc(simple.group(1)):
-            return simple.group(1).strip()
-
-        date_loc = re.search(r'(?:^|[:\s.,|–—\-])(' + TELUGU_CHAR + r'{2,24})(?:\s+(?:మండలం|అర్బన్|రూరల్|టౌన్|జిల్లా))?\s*,?\s*' + MONTHS_RE + r'\s*\d{1,2}', lead_window, re.I)
+    # 4. Unanchored month-date fallback in opening 280 chars
+    if body_scan:
+        date_loc = re.search(r'(?:^|[:\s.,|–—\-])(' + TELUGU_CHAR + r'{2,24})(?:\s+(?:మండలం|అర్బన్|రూరల్|టౌన్|జిల్లా))?\s*,?\s*' + MONTHS_RE + r'\s*\d{1,2}', body_scan[:280], re.I)
         if date_loc and not date_loc.group(1).strip().endswith('లో') and is_valid_loc(date_loc.group(1)):
             return date_loc.group(1).strip()
 
-        staffer = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s+(?:జిల్లా\s+స్టాఫర్|స్టాఫ్\s*రిపోర్టర్|విలేకరి|ప్రతినిధి|బ్యూరో)', lead_window, re.I)
-        if staffer and is_valid_loc(staffer.group(1)):
-            return staffer.group(1).strip()
-
-    # 3. High-precision extraction from Headline
+    # 5. High-precision extraction from Headline
     if headline:
         admin_match = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})\s+(?:మేజర్\s+గ్రామపంచాయతీ|గ్రామపంచాయతీ|పంచాయతీ|మండలం|మున్సిపాలిటీ|గ్రామం|గ్రామానికి|గ్రామంలో)(?:లో| పరిధిలో)?', headline)
         if admin_match and is_valid_loc(admin_match.group(1)):
@@ -189,13 +246,13 @@ def extract_exact_location(data):
         if loc_vadda and is_valid_loc(loc_vadda.group(1)):
             return loc_vadda.group(1).strip()
 
-    # 4. Body facility / jurisdiction / village / mandal / earliest known city
-    if body_for_dateline:
-        fac_body = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:టోల్\s*ప్లాజా|టోల్\s*గేట్|టోల్‌గేట్|బస్టాండ్|బస్\s*స్టాండ్|రైల్వే\s*స్టేషన్|పోలీస్\s*స్టేషన్|ఆసుపత్రి|హాస్పిటల్|కూడలి|చౌరస్తా|వంతెన|ఫ్లైఓవర్|చెక్‌పోస్ట్|చెక్\s*పోస్ట్)\s+వద్ద', body_for_dateline[:250])
+    # 6. Body facility / jurisdiction / village / mandal / earliest known city
+    if body_scan:
+        fac_body = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:టోల్\s*ప్లాజా|టోల్\s*గేట్|టోల్‌గేట్|బస్టాండ్|బస్\s*స్టాండ్|రైల్వే\s*స్టేషన్|పోలీస్\s*స్టేషన్|ఆసుపత్రి|హాస్పిటల్|కూడలి|చౌరస్తా|వంతెన|ఫ్లైఓవర్|చెక్‌పోస్ట్|చెక్\s*పోస్ట్)\s+వద్ద', body_scan[:250])
         if fac_body and is_valid_loc(fac_body.group(1)):
             return fac_body.group(1).strip()
 
-        jurisdiction = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*(?:బైపాస్|రూరల్|అర్బన్|టౌన్)?\s+పరిధిలోని\s*(' + TELUGU_CHAR + r'{2,24})?', body_for_dateline[:250])
+        jurisdiction = re.search(r'^\s*(' + TELUGU_CHAR + r'{2,24})\s*(?:బైపాస్|రూరల్|అర్బన్|టౌన్)?\s+పరిధిలోని\s*(' + TELUGU_CHAR + r'{2,24})?', body_scan[:250])
         if jurisdiction:
             spot = jurisdiction.group(2)
             area = jurisdiction.group(1)
@@ -204,7 +261,7 @@ def extract_exact_location(data):
             if area and is_valid_loc(area):
                 return area.strip()
 
-        body_village = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:మేజర్\s+గ్రామపంచాయతీ|గ్రామపంచాయతీ|పంచాయతీ|మండలం|మండలంలోని|మున్సిపాలిటీ|గ్రామం|గ్రామానికి|గ్రామంలో|గ్రామ\s+(?:సర్పంచ్|ప్రజలు|పెద్దలు|స్థాయి|సభ))(?:లోని| పరిధిలోని|లో)?', body_for_dateline[:350])
+        body_village = re.search(r'(' + TELUGU_CHAR + r'{2,24})\s+(?:మేజర్\s+గ్రామపంచాయతీ|గ్రామపంచాయతీ|పంచాయతీ|మండలం|మండలంలోని|మున్సిపాలిటీ|గ్రామం|గ్రామానికి|గ్రామంలో|గ్రామ\s+(?:సర్పంచ్|ప్రజలు|పెద్దలు|స్థాయి|సభ))(?:లోని| పరిధిలోని|లో)?', body_scan[:350])
         if body_village and is_valid_loc(body_village.group(1)):
             return body_village.group(1).strip()
 
@@ -218,14 +275,14 @@ def extract_exact_location(data):
                     best_city = city
             return best_city
 
-        body_city = _earliest_known(body_for_dateline[:260])
+        body_city = _earliest_known(body_scan[:260])
         if body_city:
             return body_city
         hl_city = _earliest_known(headline) if headline else None
         if hl_city:
             return hl_city
 
-    # 5. Last-resort headline `<word>లో` (excluding plural '-ల్లో' stems)
+    # 7. Last-resort headline `<word>లో` (excluding plural '-ల్లో' stems)
     if headline:
         loc_in = re.search(r'(?:^|["\'\s:–—])(' + TELUGU_CHAR + r'{2,24})లో(?:\s|$|[.,!?])', headline)
         if loc_in:

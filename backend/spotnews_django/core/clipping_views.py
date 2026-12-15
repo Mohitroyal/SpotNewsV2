@@ -101,7 +101,13 @@ def _fire_stage_update_async(clipping_id: str, stage_msg: str, progress: int):
             def _do():
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "UPDATE clippings SET custom_layout = COALESCE(custom_layout, '{}'::jsonb) || %s::jsonb WHERE id = %s",
+                        """
+                        UPDATE clippings
+                        SET custom_layout = COALESCE(custom_layout, '{}'::jsonb) || %s::jsonb
+                        WHERE id = %s
+                          AND (png_url IS NULL OR length(trim(png_url)) = 0)
+                          AND COALESCE(status, '') NOT IN ('approved', 'failed', 'rejected')
+                        """,
                         [patch, clipping_id],
                     )
                     if not connection.in_atomic_block:
@@ -109,6 +115,11 @@ def _fire_stage_update_async(clipping_id: str, stage_msg: str, progress: int):
             _run_db_with_retry(_do, attempts=2, delay=0.25)
         except Exception as e:
             print(f"[DEBUG STAGE UPDATE] {e}")
+        finally:
+            try:
+                connection.close()
+            except Exception:
+                pass
 
     try:
         _, aux = _get_executors()
@@ -117,12 +128,61 @@ def _fire_stage_update_async(clipping_id: str, stage_msg: str, progress: int):
         pass
 
 
+def _supabase_rest_patch_clipping(clipping_id: str, row_fields: dict, custom_layout_patch: dict = None) -> bool:
+    """HTTPS PostgREST fallback so finished clippings are never lost if direct Postgres pooler fails."""
+    sb_url = (getattr(storage_service, "supabase_url", None) or "").rstrip("/")
+    sb_key = getattr(storage_service, "supabase_key", None) or ""
+    if not sb_url or not sb_key:
+        return False
+    try:
+        import httpx
+        headers = {
+            "apikey": sb_key,
+            "Authorization": f"Bearer {sb_key}",
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        }
+        payload = dict(row_fields or {})
+        if custom_layout_patch:
+            merged_cl = {}
+            try:
+                get_resp = httpx.get(
+                    f"{sb_url}/rest/v1/clippings?id=eq.{clipping_id}&select=custom_layout",
+                    headers={"apikey": sb_key, "Authorization": f"Bearer {sb_key}"},
+                    timeout=6.0,
+                )
+                if get_resp.status_code == 200:
+                    rows = get_resp.json()
+                    if isinstance(rows, list) and rows and isinstance(rows[0].get("custom_layout"), dict):
+                        merged_cl = dict(rows[0]["custom_layout"])
+            except Exception:
+                pass
+            merged_cl.update(custom_layout_patch)
+            payload["custom_layout"] = merged_cl
+
+        patch_resp = httpx.patch(
+            f"{sb_url}/rest/v1/clippings?id=eq.{clipping_id}",
+            headers=headers,
+            json=payload,
+            timeout=10.0,
+        )
+        ok = 200 <= patch_resp.status_code < 300
+        if not ok:
+            print(f"[SUPABASE REST FALLBACK] HTTP {patch_resp.status_code}: {patch_resp.text[:200]}")
+        return ok
+    except Exception as rest_err:
+        print(f"[SUPABASE REST FALLBACK ERROR] {rest_err}")
+        return False
+
+
 def _is_transient_db_error(err):
     if isinstance(err, (OperationalError, InterfaceError)):
         return True
     msg = str(err or "").lower()
     return any(tok in msg for tok in (
-        "eauthquery", "auth_query", "connection to server", "timeout expired",
+        "eauthquery", "auth_query", "emaxconnsession", "max clients reached",
+        "remaining connection slots", "too many clients",
+        "connection to server", "timeout expired",
         "server closed the connection", "ssl connection has been closed",
         "connection reset", "could not connect", "terminating connection"
     ))
@@ -519,13 +579,13 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             "application/pdf",
         )
 
-        png_url = png_future.result()
+        png_url = png_future.result(timeout=95.0)
         if not png_url:
             raise RuntimeError("Generated clipping image upload failed - png_url is empty")
 
         pdf_url = ""
         try:
-            pdf_url = pdf_future.result()
+            pdf_url = pdf_future.result(timeout=45.0)
         except Exception as pdf_err:
             print(f"[BACKGROUND PDF UPLOAD WARN] Non-fatal PDF upload failure for {clipping_id}: {pdf_err}")
         print(f"[TIMING] Clipping {clipping_id} parallel PNG+PDF upload finished in {time.perf_counter() - t_up_start:.2f}s")
@@ -1003,7 +1063,26 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                 if not connection.in_atomic_block:
                     connection.commit()
 
-        _run_db_with_retry(_save_completed, attempts=4, delay=0.35)
+        try:
+            _run_db_with_retry(_save_completed, attempts=5, delay=0.5)
+        except Exception as db_save_err:
+            print(f"[BACKGROUND] DB completion save failed for {clipping_id}, trying HTTPS REST fallback: {db_save_err}")
+            rest_fields = {
+                "status": final_status,
+                "png_url": png_url,
+                "pdf_url": pdf_url,
+                "template_id": template_id,
+                "publication_name": pub_name,
+                "publication_date": pub_date,
+                "state": clip_state,
+                "district": clip_district,
+                "is_posted": final_is_posted,
+                "approval_notified": bool(is_auto_approve),
+            }
+            if mp4_url:
+                rest_fields["mp4_url"] = mp4_url
+            if not _supabase_rest_patch_clipping(clipping_id, rest_fields, completion_patch):
+                raise db_save_err
         print(f"[BACKGROUND] Finished clipping generation for {clipping_id}")
 
         # Dispatch push notifications asynchronously AFTER marking completed so user preview never waits on FCM
@@ -1034,6 +1113,11 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                         )
                 except Exception as notif_err:
                     print(f"[AUTO-APPROVE NOTIF ERROR] {notif_err}")
+                finally:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
 
             try:
                 _, aux_exec = _get_executors()
@@ -1052,35 +1136,22 @@ def run_clipping_generation_background(clipping_id, data, user_id):
         traceback.print_exc()
 
         try:
-
-            with connection.cursor() as cursor:
-
-                cursor.execute(
-
-                    "UPDATE clippings SET status = %s, custom_layout = %s::jsonb WHERE id = %s",
-
-                    ['failed', json.dumps({"error": str(e), "stage": "Processing Error"}), clipping_id]
-
-                )
-
-                if not connection.in_atomic_block:
-
-                    connection.commit()
-
-        except Exception as db_err:
-
-            print(f"Failed to update error status: {db_err}")
-            try:
-                connection.close()
+            def _mark_failed():
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "UPDATE clippings SET status = %s, custom_layout = %s::jsonb WHERE id = %s",
+                        "UPDATE clippings SET status = %s, custom_layout = COALESCE(custom_layout, '{}'::jsonb) || %s::jsonb WHERE id = %s",
                         ['failed', json.dumps({"error": str(e), "stage": "Processing Error"}), clipping_id]
                     )
                     if not connection.in_atomic_block:
                         connection.commit()
-            except Exception as final_db_err:
-                print(f"Fatal error updating clipping error status: {final_db_err}")
+            _run_db_with_retry(_mark_failed, attempts=3, delay=0.4)
+        except Exception as final_db_err:
+            print(f"Fatal error updating clipping error status via DB ({final_db_err}), trying REST fallback")
+            _supabase_rest_patch_clipping(
+                clipping_id,
+                {"status": "failed", "is_posted": False},
+                {"error": str(e), "stage": "Processing Error"},
+            )
     finally:
         for p in (temp_png, temp_pdf, temp_overlay):
             try:
@@ -1096,6 +1167,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             sem_held = False
         try:
             close_old_connections()
+            connection.close()
         except Exception:
             pass
 

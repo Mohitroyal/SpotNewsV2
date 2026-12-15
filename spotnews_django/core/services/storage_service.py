@@ -113,25 +113,24 @@ class StorageService:
         else:
             self.supabase = None
         self.bucket = getattr(settings, 'SUPABASE_STORAGE_BUCKET', "newscraft")
-        self._http_lock = threading.Lock()
-        self._http_client: Optional[httpx.Client] = None
-        self._http_pid: Optional[int] = None
+        self._thread_local = threading.local()
 
     def _get_http_client(self) -> httpx.Client:
         pid = os.getpid()
-        with self._http_lock:
-            if self._http_client is None or self._http_pid != pid or self._http_client.is_closed:
-                self._http_client = httpx.Client(
-                    timeout=httpx.Timeout(90.0, connect=6.0),
-                    limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=45.0),
-                )
-                self._http_pid = pid
-            return self._http_client
+        client = getattr(self._thread_local, "http_client", None)
+        client_pid = getattr(self._thread_local, "http_pid", None)
+        if client is None or client_pid != pid or client.is_closed:
+            client = httpx.Client(
+                timeout=httpx.Timeout(30.0, connect=6.0),
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=30.0),
+            )
+            self._thread_local.http_client = client
+            self._thread_local.http_pid = pid
+        return client
 
     def _reset_http_client(self) -> None:
-        with self._http_lock:
-            old = self._http_client
-            self._http_client = None
+        old = getattr(self._thread_local, "http_client", None)
+        self._thread_local.http_client = None
         if old is not None:
             try:
                 old.close()
@@ -163,13 +162,14 @@ class StorageService:
             "cache-control": "public, max-age=31536000",
         }
 
+        req_timeout = httpx.Timeout(120.0 if resolved_ct.startswith("video/") else 30.0, connect=6.0)
         last_err = None
         for attempt in range(3):
             if attempt > 0:
                 time.sleep(0.35 * attempt)
             try:
                 client = self._get_http_client()
-                resp = client.post(upload_url, headers=headers, content=payload_bytes)
+                resp = client.post(upload_url, headers=headers, content=payload_bytes, timeout=req_timeout)
                 if resp.status_code >= 400:
                     raise Exception(f"HTTP {resp.status_code}: {resp.text[:160]}")
                 url = _supabase_public_url(destination_path)

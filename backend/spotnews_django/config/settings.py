@@ -88,11 +88,24 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'config.wsgi.application'
 
+def _resolve_database_url() -> str:
+    raw = os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR}/db.sqlite3")
+    # Supabase Session Mode (:5432) limits total clients to pool_size=15 (EMAXCONNSESSION under Gunicorn+worker threads).
+    # Automatically route Supavisor pooler URLs to Transaction Mode (:6543) unless explicitly disabled.
+    if (
+        'pooler.supabase.com:5432/' in raw
+        and os.getenv('FORCE_SUPABASE_SESSION_POOLER', '').strip().lower() not in ('1', 'true', 'yes')
+    ):
+        raw = raw.replace('pooler.supabase.com:5432/', 'pooler.supabase.com:6543/', 1)
+    return raw
+
+
 DATABASES = {
-    'default': dj_database_url.config(
-        default=os.getenv('DATABASE_URL', f"sqlite:///{BASE_DIR}/db.sqlite3"),
-        conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '180')),
-        conn_health_checks=False,
+    'default': dj_database_url.parse(
+        _resolve_database_url(),
+        # Close connections cleanly after each request/background task so worker/executor threads never pin pool slots
+        conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '0')),
+        conn_health_checks=True,
     )
 }
 if DATABASES['default'].get('ENGINE', '').endswith('postgresql'):
@@ -116,9 +129,6 @@ STATIC_URL = 'static/'
 STATICFILES_DIRS = [BASE_DIR / 'static']
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
-
-DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('DATA_UPLOAD_MAX_MEMORY_SIZE', str(200 * 1024 * 1024)))
-FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('FILE_UPLOAD_MAX_MEMORY_SIZE', str(10 * 1024 * 1024)))
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
