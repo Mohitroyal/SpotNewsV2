@@ -29,10 +29,11 @@ from .services.grok_service import grok_service
 from .services.render_service import render_service
 
 from .services.storage_service import storage_service, cache_uploaded_image_bytes
+from .services.virtual_room import virtual_room
 from .location_helper import extract_exact_location, RAW_LOGO_DATA_URI
 
 
-_MAX_GEN_CONCURRENCY = max(2, int(os.getenv("RENDER_CONCURRENCY", "3")))
+_MAX_GEN_CONCURRENCY = max(3, int(os.getenv("RENDER_CONCURRENCY", "4")))
 _INSTANCE_GENERATION_SEMAPHORE = threading.Semaphore(_MAX_GEN_CONCURRENCY)
 _VIDEO_FFMPEG_SEMAPHORE = threading.Semaphore(1)
 
@@ -72,8 +73,8 @@ def _get_executors():
     pid = os.getpid()
     with _EXECUTOR_LOCK:
         if _GEN_EXECUTOR is None or _AUX_EXECUTOR is None or _EXECUTOR_PID != pid:
-            _GEN_EXECUTOR = ThreadPoolExecutor(max_workers=max(10, _MAX_GEN_CONCURRENCY * 3), thread_name_prefix="clip-gen")
-            _AUX_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="clip-aux")
+            _GEN_EXECUTOR = ThreadPoolExecutor(max_workers=max(32, _MAX_GEN_CONCURRENCY * 8), thread_name_prefix="clip-gen")
+            _AUX_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="clip-aux")
             _EXECUTOR_PID = pid
         return _GEN_EXECUTOR, _AUX_EXECUTOR
 
@@ -222,25 +223,48 @@ def run_clipping_generation_background(clipping_id, data, user_id):
     render_data = {}
     template_id = str(data.get("template_id") or "classic").strip()
 
-    # Bounded Playwright render concurrency (released immediately before any slow FFmpeg video encode)
-    acquired = _INSTANCE_GENERATION_SEMAPHORE.acquire(timeout=45.0)
+    # Peak-time Virtual Waiting Room: off-peak (<= capacity) runs immediately with 0 wait;
+    # under heavy load (7th+ concurrent user), waits cleanly in fair FIFO order instead of failing.
+    def _on_queue_pos(pos: int, est_sec: int):
+        _fire_stage_update_async(
+            clipping_id,
+            f"High traffic — Waiting in virtual room (#{pos} in line, ~{est_sec}s)...",
+            8,
+        )
+
+    user_key = str(user_id or data.get("email") or data.get("user_email") or clipping_id)
+    max_wait_sec = float(os.getenv("VIRTUAL_ROOM_MAX_WAIT_SEC", "210.0"))
+    acquired, waited_in_room = virtual_room.wait_for_slot(
+        clipping_id,
+        user_key=user_key,
+        local_sem=_INSTANCE_GENERATION_SEMAPHORE,
+        max_wait_sec=max_wait_sec,
+        on_position_change=_on_queue_pos,
+    )
     sem_held = acquired
+    if waited_in_room and acquired:
+        _fire_stage_update_async(clipping_id, "Your turn! Processing newspaper layout...", 15)
     if not acquired:
-        err_msg = "Server busy: Generation queue timeout. Another clipping is currently rendering. Please retry."
-        print(f"[CONCURRENCY] Clipping {clipping_id} rejected: instance generation slot occupied.")
+        err_msg = "Server busy: Virtual waiting room timeout after heavy traffic. Please retry."
+        print(f"[CONCURRENCY] Clipping {clipping_id} exceeded virtual room wait ({max_wait_sec}s).")
         try:
             def _mark_busy():
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "UPDATE clippings SET status = %s, custom_layout = %s::jsonb WHERE id = %s",
+                        "UPDATE clippings SET status = %s, custom_layout = COALESCE(custom_layout, '{}'::jsonb) || %s::jsonb WHERE id = %s",
                         ['failed', json.dumps({"error": err_msg, "stage": "Server Busy"}), clipping_id]
                     )
                     if not connection.in_atomic_block:
                         connection.commit()
             _run_db_with_retry(_mark_busy, attempts=3)
         except Exception:
-            pass
+            _supabase_rest_patch_clipping(
+                clipping_id,
+                {"status": "failed", "is_posted": False},
+                {"error": err_msg, "stage": "Server Busy"},
+            )
         finally:
+            virtual_room.release_ticket(clipping_id)
             try:
                 close_old_connections()
                 connection.close()
@@ -590,13 +614,14 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             print(f"[BACKGROUND PDF UPLOAD WARN] Non-fatal PDF upload failure for {clipping_id}: {pdf_err}")
         print(f"[TIMING] Clipping {clipping_id} parallel PNG+PDF upload finished in {time.perf_counter() - t_up_start:.2f}s")
 
-        # Release Playwright render slot BEFORE any slow FFmpeg video encode so photo clippings never queue behind videos
+        # Release Playwright render slot & virtual room ticket BEFORE any slow FFmpeg video encode so photo clippings never queue behind videos
         if sem_held:
             try:
                 _INSTANCE_GENERATION_SEMAPHORE.release()
             except Exception:
                 pass
             sem_held = False
+        virtual_room.release_ticket(clipping_id)
 
         mp4_url = None
 
@@ -1165,6 +1190,7 @@ def run_clipping_generation_background(clipping_id, data, user_id):
             except Exception:
                 pass
             sem_held = False
+        virtual_room.release_ticket(clipping_id)
         try:
             close_old_connections()
             connection.close()
@@ -1331,6 +1357,15 @@ def create_clipping(request):
         req_state = (data.get('state') or '').strip() or 'Andhra Pradesh'
         req_district = (data.get('district') or '').strip() or 'All'
 
+        user_key = str(user_id or data.get("email") or data.get("user_email") or clipping_id)
+        admitted_now, queue_pos, est_wait_sec = virtual_room.enqueue_or_admit(clipping_id, user_key)
+        initial_stage = (
+            f"High traffic — Waiting in virtual room (#{queue_pos} in line, ~{est_wait_sec}s)..."
+            if not admitted_now
+            else "Processing newspaper layout"
+        )
+        initial_progress = 8 if not admitted_now else 15
+
         def _insert_clipping_job():
             nonlocal req_state, req_district
             with connection.cursor() as cursor:
@@ -1384,6 +1419,10 @@ def create_clipping(request):
                     "imageUrls": data.get("image_urls", []),
                     "state": req_state,
                     "district": req_district,
+                    "stage": initial_stage,
+                    "progress": initial_progress,
+                    "virtual_room": not admitted_now,
+                    "queue_position": queue_pos,
                 }
                 raw_custom_layout.pop("_jwt_role", None)
                 custom_layout_data = _strip_heavy_inline_blobs(raw_custom_layout)
@@ -1397,21 +1436,29 @@ def create_clipping(request):
                 if not connection.in_atomic_block:
                     connection.commit()
 
-        _run_db_with_retry(_insert_clipping_job, attempts=4, delay=0.4)
-
-        # Submit onto persistent background pool so worker threads keep warm Postgres TLS connections
-        gen_exec, _ = _get_executors()
-        gen_exec.submit(run_clipping_generation_background, clipping_id, data, user_id)
+        try:
+            _run_db_with_retry(_insert_clipping_job, attempts=4, delay=0.4)
+            # Submit onto persistent background pool so worker threads stay non-blocking
+            gen_exec, _ = _get_executors()
+            gen_exec.submit(run_clipping_generation_background, clipping_id, data, user_id)
+        except Exception:
+            virtual_room.release_ticket(clipping_id)
+            raise
 
         return JsonResponse({
             "success": True,
             "data": {
                 "id": clipping_id,
                 "status": "processing",
+                "stage": initial_stage,
+                "progress": initial_progress,
+                "virtual_room": not admitted_now,
+                "queue_position": queue_pos,
+                "estimated_wait_sec": est_wait_sec,
                 "headline": headline,
                 "template_id": template_id
             },
-            "message": "Generation started successfully"
+            "message": initial_stage if not admitted_now else "Generation started successfully"
         })
 
     except Exception as e:
