@@ -21,6 +21,8 @@ class RagPipelineTests(SimpleTestCase):
         self.assertEqual(detect_user_language("బెంగళూరులో తాజా వార్తలు ఏమిటి?"), "te")
         self.assertEqual(detect_user_language("बेंगलुरु की ताजा खबरें क्या हैं?"), "hi")
         self.assertEqual(detect_user_language("What happened in Bengaluru?"), "en")
+        self.assertEqual(detect_user_language("What happened in Bengaluru?", preferred_language="en", default_language="te"), "te")
+        self.assertEqual(detect_user_language("What happened in Bengaluru? Reply in English", preferred_language="en", default_language="te"), "en")
 
     def test_no_relevant_articles_returns_grounded_refusal_without_llm_call(self):
         mock_llm = MagicMock()
@@ -29,11 +31,17 @@ class RagPipelineTests(SimpleTestCase):
             patch("ai_chat.services.rag_service._create_llm", return_value=mock_llm),
             patch("ai_chat.services.rag_service.retrieve_relevant_chunks", return_value=[]),
         ):
-            result = answer_question("What happened on Mars yesterday?")
+            result_te = answer_question("What happened on Mars yesterday?")
+            result_en = answer_question("What happened on Mars yesterday? Reply in English")
 
-        self.assertFalse(result["grounded"])
-        self.assertEqual(result["sources"], [])
-        self.assertIn("does not contain enough relevant published articles", result["answer"])
+        self.assertFalse(result_te["grounded"])
+        self.assertEqual(result_te["sources"], [])
+        self.assertEqual(result_te["language"], "te")
+        self.assertIn("RTI Express", result_te["answer"])
+
+        self.assertFalse(result_en["grounded"])
+        self.assertEqual(result_en["language"], "en")
+        self.assertIn("does not contain enough relevant published articles", result_en["answer"])
         mock_llm.invoke.assert_not_called()
 
     def test_grounded_answer_with_sources_and_followup_rewrite(self):

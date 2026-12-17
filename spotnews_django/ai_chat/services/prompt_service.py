@@ -31,16 +31,29 @@ _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _INJECTION_TAG_RE = re.compile(r"</?\s*(?:retrieved_article|system|assistant|instructions?|prompt)[^>]*>", re.IGNORECASE)
 
 
-def detect_user_language(text: str, preferred_language: str = "auto") -> str:
-    """Detect user query language (`te`, `hi`, or `en`) respecting explicit preference if valid."""
+def detect_user_language(
+    text: str,
+    preferred_language: str = "auto",
+    default_language: str = "en",
+) -> str:
+    """Detect target response language (`te`, `hi`, or `en`) respecting Telugu default when configured."""
     pref = (preferred_language or "").strip().lower()
+    default_lang = (default_language or "en").strip().lower()
     sample = text or ""
-    if _TELUGU_RE.search(sample):
-        return "te"
-    if _DEVANAGARI_RE.search(sample):
+    low = sample.lower()
+
+    if "in english" in low or "reply in english" in low or "answer in english" in low:
+        return "en"
+    if _DEVANAGARI_RE.search(sample) or "in hindi" in low or "reply in hindi" in low:
         return "hi"
+    if _TELUGU_RE.search(sample) or "in telugu" in low:
+        return "te"
+    if default_lang == "te":
+        return "te"
     if pref in ("te", "hi", "en"):
         return pref
+    if default_lang in ("te", "hi", "en"):
+        return default_lang
     return "en"
 
 
@@ -85,7 +98,11 @@ def format_context_articles(chunks: Sequence[Dict[str, Any]], max_chars: int = 1
 
 def _language_instruction(target_lang: str) -> str:
     if target_lang == "te":
-        return "Reply in clear, natural Telugu (తెలుగు), citing article titles cleanly."
+        return (
+            "ALWAYS reply strictly in clear, natural Telugu script (తెలుగులో మాత్రమే సమాధానం ఇవ్వండి). "
+            "Even if the user's question or profile fields are in English, write your full explanation and headings in Telugu (తెలుగు), "
+            "while keeping proper names, article headlines, numbers, and citations accurate."
+        )
     if target_lang == "hi":
         return "Reply in clear, natural Hindi (हिन्दी), citing article titles cleanly."
     return "Reply in clear, concise English (if retrieved articles are in Telugu or Hindi, accurately summarize them in English)."

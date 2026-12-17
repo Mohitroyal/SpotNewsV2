@@ -147,7 +147,11 @@ def answer_question(
         )
 
     bounded_history = list(history or [])[-cfg.max_history_messages :] if cfg.max_history_messages > 0 else []
-    target_lang = detect_user_language(clean_question, preferred_language=preferred_language)
+    target_lang = detect_user_language(
+        clean_question,
+        preferred_language=preferred_language,
+        default_language=cfg.default_response_language,
+    )
 
     llm = _create_llm()
     personal_mode = is_personal_query(clean_question)

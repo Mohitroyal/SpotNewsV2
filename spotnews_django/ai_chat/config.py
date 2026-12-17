@@ -36,6 +36,7 @@ class RagConfig:
     rate_limit_per_minute: int
     embed_batch_size: int
     public_article_base_url: str
+    default_response_language: str
 
 
 def get_rag_config() -> RagConfig:
@@ -62,4 +63,7 @@ def get_rag_config() -> RagConfig:
             or os.getenv("FRONTEND_PUBLIC_URL", "").strip()
             or "https://spotnewsv2-ew09.onrender.com"
         ).rstrip("/"),
+        default_response_language=(
+            os.getenv("RAG_DEFAULT_LANGUAGE", "te").strip().lower() or "te"
+        ),
     )
