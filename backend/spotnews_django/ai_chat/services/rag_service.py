@@ -11,6 +11,7 @@ from ai_chat.services.prompt_service import (
     no_results_message,
 )
 from ai_chat.services.retrieval_service import extract_unique_sources, retrieve_relevant_chunks
+from ai_chat.services.user_context_service import get_authenticated_user_context, is_personal_query
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,7 @@ def answer_question(
     history: Optional[Sequence[Dict[str, str]]] = None,
     filters: Optional[Dict[str, Any]] = None,
     preferred_language: str = "auto",
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute end-to-end LangChain + Groq RAG pipeline:
@@ -148,6 +150,11 @@ def answer_question(
     target_lang = detect_user_language(clean_question, preferred_language=preferred_language)
 
     llm = _create_llm()
+    personal_mode = is_personal_query(clean_question)
+    user_ctx = get_authenticated_user_context(user_id) if (personal_mode and user_id) else None
+    user_profile = (user_ctx or {}).get("profile")
+    user_recent_articles = (user_ctx or {}).get("recent_articles") or []
+
     search_query = _rewrite_follow_up_query(clean_question, bounded_history, llm=llm)
 
     try:
@@ -156,13 +163,22 @@ def answer_question(
             chunks = retrieve_relevant_chunks(clean_question, top_k=cfg.top_k, filters=filters)
     except Exception as exc:
         logger.exception("Retrieval failure during RAG query: %s", exc)
-        raise RagPipelineError(
-            "Unable to search the news database right now. Please try again shortly.",
-            status_code=503,
-            code="retrieval_error",
-        ) from exc
+        if not user_profile:
+            raise RagPipelineError(
+                "Unable to search the news database right now. Please try again shortly.",
+                status_code=503,
+                code="retrieval_error",
+            ) from exc
+        chunks = []
 
-    if not chunks:
+    if personal_mode and user_recent_articles:
+        existing_ids = {str(ch.get("article_id")) for ch in chunks}
+        for art in user_recent_articles:
+            if str(art.get("article_id")) not in existing_ids:
+                chunks.append(art)
+        chunks = chunks[: max(cfg.top_k, 5)]
+
+    if not chunks and not user_profile:
         return {
             "answer": no_results_message(target_lang),
             "sources": [],
@@ -179,6 +195,7 @@ def answer_question(
         history=bounded_history,
         target_language=target_lang,
         max_context_chars=cfg.max_context_chars,
+        user_profile=user_profile,
     )
 
     used_model = cfg.groq_model

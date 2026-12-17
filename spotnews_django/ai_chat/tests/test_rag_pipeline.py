@@ -123,6 +123,41 @@ class RagPipelineTests(SimpleTestCase):
         self.assertTrue(res["grounded"])
         self.assertEqual(res["model"], "qwen/qwen3.8-27b")
 
+    def test_personal_profile_query_uses_authenticated_user_context(self):
+        from ai_chat.services.user_context_service import is_personal_query
+
+        self.assertTrue(is_personal_query("Tell me about me"))
+        self.assertTrue(is_personal_query("who am i"))
+        self.assertTrue(is_personal_query("నన్ను గురించి చెప్పు"))
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(
+            content="You are Mohit (role: superadmin) in Hyderabad with 5 published articles."
+        )
+        fake_ctx = {
+            "profile": {
+                "user_id": "user-123",
+                "full_name": "Mohit",
+                "role": "superadmin",
+                "district": "Hyderabad",
+                "published_articles_count": 5,
+            },
+            "recent_articles": [],
+        }
+
+        with (
+            patch("ai_chat.services.rag_service._create_llm", return_value=mock_llm),
+            patch("ai_chat.services.rag_service.retrieve_relevant_chunks", return_value=[]),
+            patch("ai_chat.services.rag_service.get_authenticated_user_context", return_value=fake_ctx),
+        ):
+            res = answer_question("Tell me about me", user_id="user-123")
+
+        self.assertTrue(res["grounded"])
+        self.assertIn("Mohit", res["answer"])
+        sent_payload = mock_llm.invoke.call_args[0][0][-1].content
+        self.assertIn("<authenticated_user_profile>", sent_payload)
+        self.assertIn("full_name: Mohit", sent_payload)
+
     def test_build_rag_messages_includes_system_history_and_context(self):
         msgs = build_rag_messages(
             question="Any updates?",

@@ -69,6 +69,7 @@ def process_chat_turn(
         history=history,
         filters=filters,
         preferred_language=preferred_language if preferred_language != "auto" else session.language,
+        user_id=user_id,
     )
 
     with transaction.atomic():
