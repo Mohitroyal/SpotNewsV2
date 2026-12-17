@@ -1110,6 +1110,14 @@ def run_clipping_generation_background(clipping_id, data, user_id):
                 raise db_save_err
         print(f"[BACKGROUND] Finished clipping generation for {clipping_id}")
 
+        # Non-blocking RAG index sync when clipping is auto-approved & published
+        if final_is_posted and final_status == "approved":
+            try:
+                from ai_chat.ingestion.indexer import schedule_article_sync
+                schedule_article_sync(str(clipping_id))
+            except Exception as rag_err:
+                print(f"[BACKGROUND RAG SYNC NOTE] {rag_err}")
+
         # Dispatch push notifications asynchronously AFTER marking completed so user preview never waits on FCM
         if is_auto_approve:
             headline_text = (render_data.get("headline") or data.get("headline") or "Spot News 24x7 - తాజా వార్తలు").strip()

@@ -1,0 +1,175 @@
+import logging
+from typing import Any, Dict, List, Optional, Sequence
+
+from langchain_groq import ChatGroq
+
+from ai_chat.config import get_rag_config
+from ai_chat.services.prompt_service import (
+    build_query_rewrite_messages,
+    build_rag_messages,
+    detect_user_language,
+    no_results_message,
+)
+from ai_chat.services.retrieval_service import extract_unique_sources, retrieve_relevant_chunks
+
+logger = logging.getLogger(__name__)
+
+
+class RagPipelineError(Exception):
+    """Controlled exception carrying a safe, user-facing error message and HTTP status."""
+
+    def __init__(self, user_message: str, status_code: int = 503, code: str = "rag_error") -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.status_code = status_code
+        self.code = code
+
+
+def _create_llm() -> ChatGroq:
+    cfg = get_rag_config()
+    if not cfg.groq_api_key:
+        raise RagPipelineError(
+            "AI News Assistant is temporarily unconfigured (missing Groq API key). Please try again later.",
+            status_code=503,
+            code="llm_unconfigured",
+        )
+    return ChatGroq(
+        api_key=cfg.groq_api_key,
+        model=cfg.groq_model,
+        temperature=cfg.groq_temperature,
+        timeout=cfg.groq_timeout,
+        max_retries=2,
+    )
+
+
+def _rewrite_follow_up_query(
+    question: str,
+    history: Sequence[Dict[str, str]],
+    llm: Optional[ChatGroq] = None,
+) -> str:
+    """Resolve follow-up context into a standalone retrieval query when prior turns exist."""
+    if not history:
+        return question
+    words = (question or "").strip().split()
+    # Short or pronoun-heavy follow-ups benefit most from contextual rewriting.
+    needs_rewrite = len(words) <= 10 or any(
+        tok in question.lower()
+        for tok in ("it", "that", "those", "them", "this", "more", "details", "what about", "there", "he", "she", "they")
+    )
+    if not needs_rewrite:
+        return question
+
+    try:
+        client = llm or _create_llm()
+        resp = client.invoke(build_query_rewrite_messages(question, history))
+        rewritten = (getattr(resp, "content", None) or "").strip()
+        if rewritten and len(rewritten) <= 300:
+            return rewritten
+    except Exception as exc:
+        logger.debug("Query rewrite fallback triggered: %s", exc)
+        last_user = next((h.get("message", "") for h in reversed(history) if h.get("role") == "user"), "")
+        if last_user:
+            return f"{last_user[:160]} {question}"
+    return question
+
+
+def answer_question(
+    question: str,
+    history: Optional[Sequence[Dict[str, str]]] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    preferred_language: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Execute end-to-end LangChain + Groq RAG pipeline:
+    1. Detect target response language
+    2. Contextualize follow-up query if prior conversation history exists
+    3. Retrieve published article chunks from pgvector + FTS above relevance threshold
+    4. Short-circuit cleanly if no relevant articles were found
+    5. Generate grounded response with Groq LLM and return citation sources
+    """
+    clean_question = (question or "").strip()
+    if not clean_question:
+        raise RagPipelineError("Please enter a valid news question.", status_code=400, code="empty_question")
+
+    cfg = get_rag_config()
+    if len(clean_question) > cfg.max_input_chars:
+        raise RagPipelineError(
+            f"Question exceeds maximum allowed length of {cfg.max_input_chars} characters.",
+            status_code=400,
+            code="question_too_long",
+        )
+
+    bounded_history = list(history or [])[-cfg.max_history_messages :] if cfg.max_history_messages > 0 else []
+    target_lang = detect_user_language(clean_question, preferred_language=preferred_language)
+
+    llm = _create_llm()
+    search_query = _rewrite_follow_up_query(clean_question, bounded_history, llm=llm)
+
+    try:
+        chunks = retrieve_relevant_chunks(search_query, top_k=cfg.top_k, filters=filters)
+        if not chunks and search_query != clean_question:
+            chunks = retrieve_relevant_chunks(clean_question, top_k=cfg.top_k, filters=filters)
+    except Exception as exc:
+        logger.exception("Retrieval failure during RAG query: %s", exc)
+        raise RagPipelineError(
+            "Unable to search the news database right now. Please try again shortly.",
+            status_code=503,
+            code="retrieval_error",
+        ) from exc
+
+    if not chunks:
+        return {
+            "answer": no_results_message(target_lang),
+            "sources": [],
+            "grounded": False,
+            "retrieval_count": 0,
+            "language": target_lang,
+            "search_query": search_query,
+            "model": cfg.groq_model,
+        }
+
+    messages = build_rag_messages(
+        question=clean_question,
+        retrieved_chunks=chunks,
+        history=bounded_history,
+        target_language=target_lang,
+        max_context_chars=cfg.max_context_chars,
+    )
+
+    try:
+        response = llm.invoke(messages)
+        answer_text = (getattr(response, "content", None) or "").strip()
+    except Exception as exc:
+        err_text = str(exc).lower()
+        logger.warning("Groq API invocation failed: %s", exc)
+        if "rate" in err_text or "429" in err_text:
+            raise RagPipelineError(
+                "The AI assistant is handling high traffic right now. Please wait a moment and try again.",
+                status_code=429,
+                code="llm_rate_limited",
+            ) from exc
+        if "timeout" in err_text or "timed out" in err_text:
+            raise RagPipelineError(
+                "The AI assistant timed out while generating an answer. Please retry your question.",
+                status_code=504,
+                code="llm_timeout",
+            ) from exc
+        raise RagPipelineError(
+            "The AI assistant is temporarily unavailable. Please try again shortly.",
+            status_code=503,
+            code="llm_unavailable",
+        ) from exc
+
+    if not answer_text:
+        answer_text = no_results_message(target_lang)
+
+    sources = extract_unique_sources(chunks)
+    return {
+        "answer": answer_text,
+        "sources": sources,
+        "grounded": True,
+        "retrieval_count": len(chunks),
+        "language": target_lang,
+        "search_query": search_query,
+        "model": cfg.groq_model,
+    }

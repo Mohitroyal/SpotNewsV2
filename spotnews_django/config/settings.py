@@ -30,6 +30,7 @@ INSTALLED_APPS = [
     'otp',
     'dashboard',
     'core',
+    'ai_chat',
 ]
 
 REST_FRAMEWORK = {
