@@ -42,7 +42,7 @@ def get_rag_config() -> RagConfig:
     """Load current RAG configuration from environment variables with safe defaults."""
     return RagConfig(
         groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
-        groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile",
+        groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b",
         groq_temperature=_float_env("GROQ_TEMPERATURE", 0.1),
         groq_timeout=_float_env("GROQ_TIMEOUT", 30.0),
         embedding_model=os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-small").strip()

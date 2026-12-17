@@ -121,7 +121,7 @@ class RagPipelineTests(SimpleTestCase):
         ):
             res = answer_question("Tell me about education grants")
         self.assertTrue(res["grounded"])
-        self.assertEqual(res["model"], "llama-3.1-8b-instant")
+        self.assertEqual(res["model"], "qwen/qwen3.8-27b")
 
     def test_build_rag_messages_includes_system_history_and_context(self):
         msgs = build_rag_messages(

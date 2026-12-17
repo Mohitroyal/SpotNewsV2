@@ -25,6 +25,43 @@ class RagPipelineError(Exception):
         self.code = code
 
 
+FALLBACK_GROQ_MODELS = (
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
+
+
+def _discover_groq_chat_models(api_key: str) -> List[str]:
+    """Query Groq /models to discover active chat models enabled for the API key."""
+    try:
+        import httpx
+
+        resp = httpx.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json().get("data") or []
+        ignored_tokens = ("whisper", "orpheus", "prompt-guard", "safeguard", "tts", "guard")
+        discovered: List[str] = []
+        for item in data:
+            mid = str((item or {}).get("id") or "").strip()
+            if not mid or not (item or {}).get("active", True):
+                continue
+            low = mid.lower()
+            if any(tok in low for tok in ignored_tokens):
+                continue
+            discovered.append(mid)
+        return discovered
+    except Exception:
+        return []
+
+
 def _create_llm(model_override: Optional[str] = None) -> ChatGroq:
     cfg = get_rag_config()
     api_key = (cfg.groq_api_key or "").strip().strip('"').strip("'")
@@ -43,7 +80,7 @@ def _create_llm(model_override: Optional[str] = None) -> ChatGroq:
         )
     return ChatGroq(
         api_key=api_key,
-        model=model_name or "llama-3.3-70b-versatile",
+        model=model_name or "openai/gpt-oss-120b",
         temperature=cfg.groq_temperature,
         timeout=cfg.groq_timeout,
         max_retries=2,
@@ -153,26 +190,35 @@ def answer_question(
         print(f"[AI_CHAT GROQ ERROR] {type(exc).__name__}: {exc}", flush=True)
         logger.warning("Groq API invocation failed (%s): %s", type(exc).__name__, exc)
 
-        # Fallback once to llama-3.1-8b-instant if the configured model is unavailable or decommissioned
-        if used_model != "llama-3.1-8b-instant" and (
+        # Fallback through enabled Groq models if the configured model is unavailable or decommissioned
+        if (
             "model_not_found" in err_text
             or "decommissioned" in err_text
             or "does not exist" in err_text
             or ("model" in err_text and "404" in err_text)
         ):
-            try:
-                fallback_llm = _create_llm(model_override="llama-3.1-8b-instant")
-                response = fallback_llm.invoke(messages)
-                answer_text = (getattr(response, "content", None) or "").strip()
-                used_model = "llama-3.1-8b-instant"
-            except Exception as fb_exc:
-                exc = fb_exc
-                err_text = str(fb_exc).lower()
-                print(f"[AI_CHAT GROQ FALLBACK ERROR] {type(fb_exc).__name__}: {fb_exc}", flush=True)
+            api_key_clean = (cfg.groq_api_key or "").strip().strip('"').strip("'")
+            candidates: List[str] = [m for m in FALLBACK_GROQ_MODELS if m != used_model]
+            for disc in _discover_groq_chat_models(api_key_clean):
+                if disc != used_model and disc not in candidates:
+                    candidates.append(disc)
+
+            for cand_model in candidates[:5]:
+                try:
+                    fallback_llm = _create_llm(model_override=cand_model)
+                    response = fallback_llm.invoke(messages)
+                    answer_text = (getattr(response, "content", None) or "").strip()
+                    used_model = cand_model
+                    break
+                except Exception as fb_exc:
+                    exc = fb_exc
+                    err_text = str(fb_exc).lower()
+                    print(f"[AI_CHAT GROQ FALLBACK ERROR ({cand_model})] {type(fb_exc).__name__}: {fb_exc}", flush=True)
             else:
+                answer_text = ""
+
+            if answer_text:
                 sources = extract_unique_sources(chunks)
-                if not answer_text:
-                    answer_text = no_results_message(target_lang)
                 return {
                     "answer": answer_text,
                     "sources": sources,
