@@ -25,17 +25,25 @@ class RagPipelineError(Exception):
         self.code = code
 
 
-def _create_llm() -> ChatGroq:
+def _create_llm(model_override: Optional[str] = None) -> ChatGroq:
     cfg = get_rag_config()
-    if not cfg.groq_api_key:
+    api_key = (cfg.groq_api_key or "").strip().strip('"').strip("'")
+    model_name = (model_override or cfg.groq_model or "").strip().strip('"').strip("'")
+    if not api_key:
         raise RagPipelineError(
             "AI News Assistant is temporarily unconfigured (missing Groq API key). Please try again later.",
             status_code=503,
             code="llm_unconfigured",
         )
+    if api_key.startswith("xai-"):
+        raise RagPipelineError(
+            "GROQ_API_KEY looks like an xAI Grok key (xai-...). Please set a Groq Cloud API key (gsk_...) from console.groq.com.",
+            status_code=503,
+            code="llm_wrong_provider_key",
+        )
     return ChatGroq(
-        api_key=cfg.groq_api_key,
-        model=cfg.groq_model,
+        api_key=api_key,
+        model=model_name or "llama-3.3-70b-versatile",
         temperature=cfg.groq_temperature,
         timeout=cfg.groq_timeout,
         max_retries=2,
@@ -136,12 +144,57 @@ def answer_question(
         max_context_chars=cfg.max_context_chars,
     )
 
+    used_model = cfg.groq_model
     try:
         response = llm.invoke(messages)
         answer_text = (getattr(response, "content", None) or "").strip()
     except Exception as exc:
         err_text = str(exc).lower()
-        logger.warning("Groq API invocation failed: %s", exc)
+        print(f"[AI_CHAT GROQ ERROR] {type(exc).__name__}: {exc}", flush=True)
+        logger.warning("Groq API invocation failed (%s): %s", type(exc).__name__, exc)
+
+        # Fallback once to llama-3.1-8b-instant if the configured model is unavailable or decommissioned
+        if used_model != "llama-3.1-8b-instant" and (
+            "model_not_found" in err_text
+            or "decommissioned" in err_text
+            or "does not exist" in err_text
+            or ("model" in err_text and "404" in err_text)
+        ):
+            try:
+                fallback_llm = _create_llm(model_override="llama-3.1-8b-instant")
+                response = fallback_llm.invoke(messages)
+                answer_text = (getattr(response, "content", None) or "").strip()
+                used_model = "llama-3.1-8b-instant"
+            except Exception as fb_exc:
+                exc = fb_exc
+                err_text = str(fb_exc).lower()
+                print(f"[AI_CHAT GROQ FALLBACK ERROR] {type(fb_exc).__name__}: {fb_exc}", flush=True)
+            else:
+                sources = extract_unique_sources(chunks)
+                if not answer_text:
+                    answer_text = no_results_message(target_lang)
+                return {
+                    "answer": answer_text,
+                    "sources": sources,
+                    "grounded": True,
+                    "retrieval_count": len(chunks),
+                    "language": target_lang,
+                    "search_query": search_query,
+                    "model": used_model,
+                }
+
+        if "invalid_api_key" in err_text or "invalid api key" in err_text or "401" in err_text:
+            raise RagPipelineError(
+                "Groq rejected the configured GROQ_API_KEY (401). Please check GROQ_API_KEY in Render Environment Variables.",
+                status_code=503,
+                code="llm_auth_error",
+            ) from exc
+        if "403" in err_text or "permission" in err_text or "blocked" in err_text:
+            raise RagPipelineError(
+                "Groq API access was denied (403). Please verify your Groq account permissions or API key restrictions.",
+                status_code=503,
+                code="llm_permission_denied",
+            ) from exc
         if "rate" in err_text or "429" in err_text:
             raise RagPipelineError(
                 "The AI assistant is handling high traffic right now. Please wait a moment and try again.",

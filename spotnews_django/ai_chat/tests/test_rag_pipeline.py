@@ -93,6 +93,36 @@ class RagPipelineTests(SimpleTestCase):
                 answer_question("Tell me about education grants")
         self.assertEqual(ctx.exception.status_code, 429)
 
+    def test_llm_auth_error_and_model_fallback(self):
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = Exception("Error code: 401 - invalid_api_key")
+        sample_chunk = {
+            "article_id": "11111111-1111-1111-1111-111111111111",
+            "title": "Education Grants",
+            "chunk_text": "Scholarships released for rural colleges.",
+            "article_url": "https://spotnewsv2-ew09.onrender.com/n/11111111-1111-1111-1111-111111111111",
+            "score": 0.88,
+        }
+        with (
+            patch("ai_chat.services.rag_service._create_llm", return_value=mock_llm),
+            patch("ai_chat.services.rag_service.retrieve_relevant_chunks", return_value=[sample_chunk]),
+        ):
+            with self.assertRaises(RagPipelineError) as ctx:
+                answer_question("Tell me about education grants")
+        self.assertEqual(ctx.exception.code, "llm_auth_error")
+
+        primary_llm = MagicMock()
+        primary_llm.invoke.side_effect = Exception("Error code: 404 - model_not_found")
+        fallback_llm = MagicMock()
+        fallback_llm.invoke.return_value = MagicMock(content="Scholarships were released [1].")
+        with (
+            patch("ai_chat.services.rag_service._create_llm", side_effect=[primary_llm, fallback_llm]),
+            patch("ai_chat.services.rag_service.retrieve_relevant_chunks", return_value=[sample_chunk]),
+        ):
+            res = answer_question("Tell me about education grants")
+        self.assertTrue(res["grounded"])
+        self.assertEqual(res["model"], "llama-3.1-8b-instant")
+
     def test_build_rag_messages_includes_system_history_and_context(self):
         msgs = build_rag_messages(
             question="Any updates?",
