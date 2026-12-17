@@ -1046,15 +1046,17 @@ class RenderService:
 
         template_key_clean = (data.get('template_id') or '').lower().replace('-', '_')
 
-        heading_bg = (data.get('heading_bg') or '').strip()
+        raw_heading_bg = (data.get('heading_bg') or '').strip()
+        raw_border_color = (data.get('border_color') or '').strip()
+        heading_bg = raw_heading_bg
 
-        if ('rti_express' in template_key_clean or 'rti_express' in str(data.get('logo_id', ''))) and not heading_bg:
+        if ('rti_express' in template_key_clean or 'rti_express' in str(data.get('logo_id', ''))) and not heading_bg and not is_pattern_b and not video_url:
 
             heading_bg = "#CC2222"
 
             data['heading_bg'] = "#CC2222"
 
-            data['border_color'] = data.get('border_color') or "#CC2222"
+            data['border_color'] = raw_border_color or "#CC2222"
 
 
 
@@ -1076,17 +1078,47 @@ class RenderService:
 
         custom_border_css = ""
 
-        if data.get('border_color'):
+        if raw_border_color:
 
             custom_border_css = f"""
 
             .headline-section, .headline-block {{
 
-                border-color: {data.get('border_color')} !important;
+                border-color: {raw_border_color} !important;
+
+            }}
+
+            .newspaper-container {{
+
+                border-color: {raw_border_color} !important;
 
             }}
 
             """
+
+            if is_pattern_b or bool(video_url):
+
+                custom_border_css += f"""
+
+                .newspaper-container {{
+
+                    border: 3px solid {raw_border_color} !important;
+
+                }}
+
+                .headline-indicator-pill {{
+
+                    background: {raw_border_color} !important;
+
+                }}
+
+                .bottom-ticker-bar {{
+
+                    background: {raw_border_color} !important;
+
+                }}
+
+                """
 
 
 
@@ -1104,6 +1136,56 @@ class RenderService:
 
         """ if heading_bg else ""
 
+        pattern_b_heading_css = ""
+
+        if heading_bg and (is_pattern_b or bool(video_url)):
+
+            if heading_bg.lower() in ("#fff", "#ffffff"):
+
+                pattern_b_heading_css = """
+
+                .article-headline {
+
+                    background-color: #FFFFFF !important;
+
+                    color: #0A2540 !important;
+
+                }
+
+                """
+
+            else:
+
+                pattern_b_heading_css = f"""
+
+                .article-headline {{
+
+                    background-color: {heading_bg} !important;
+
+                    color: {headline_text_color} !important;
+
+                    padding: 12px 14px !important;
+
+                    border-radius: 6px !important;
+
+                }}
+
+                """
+
+        zone_heading_css = ""
+
+        if heading_bg and any(t in template_key_clean for t in ("bharath_reporter", "national_news")):
+
+            zone_heading_css = f"""
+
+            .headline-zone {{
+
+                background-color: {heading_bg} !important;
+
+            }}
+
+            """
+
 
 
         dynamic_css = f"""
@@ -1114,7 +1196,7 @@ class RenderService:
 
                 --primary-color: {data.get('primary_color') or '#1d70b8'};
 
-                --border-color: {data.get('border_color') or '#111111'};
+                --border-color: {raw_border_color or '#111111'};
 
             }}
 
@@ -1131,6 +1213,10 @@ class RenderService:
                 text-shadow: 0 1px 0 rgba(0,0,0,0.08);
 
             }}
+
+            {zone_heading_css}
+
+            {pattern_b_heading_css}
 
             {custom_border_css}
 
