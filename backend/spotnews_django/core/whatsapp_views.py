@@ -78,7 +78,13 @@ def _handle_webhook_event(request) -> JsonResponse:
 
     for msg in messages:
         msg_id = msg.get("message_id") or ""
-        if msg_id and is_duplicate_and_mark(f"msg:{msg_id}"):
+        if msg_id and is_duplicate_and_mark(
+            f"msg:{msg_id}",
+            event_type="message",
+            message_id=msg_id,
+            sender=msg.get("sender") or "",
+            payload=msg,
+        ):
             duplicate_messages += 1
             logger.info("Skipped duplicate WhatsApp message_id=%s", msg_id)
             continue
@@ -89,7 +95,13 @@ def _handle_webhook_event(request) -> JsonResponse:
     for st in statuses:
         st_id = st.get("message_id") or ""
         st_name = st.get("status") or ""
-        if st_id and st_name and is_duplicate_and_mark(f"status:{st_id}:{st_name}"):
+        if st_id and st_name and is_duplicate_and_mark(
+            f"status:{st_id}:{st_name}",
+            event_type="status",
+            message_id=st_id,
+            sender=st.get("recipient_id") or "",
+            payload=st,
+        ):
             duplicate_statuses += 1
             continue
         unique_statuses.append(st)

@@ -19,6 +19,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .whatsapp_db_service import acquire_durable_event, update_event_forward_status
+
 try:
     import fcntl
 except ImportError:  # Windows local dev fallback
@@ -95,15 +97,34 @@ def _prune_dedup_map(store: Dict[str, float], now: float) -> Dict[str, float]:
     return cleaned
 
 
-def is_duplicate_and_mark(dedup_key: str, state_path: Optional[str] = None) -> bool:
+def is_duplicate_and_mark(
+    dedup_key: str,
+    state_path: Optional[str] = None,
+    *,
+    event_type: str = "message",
+    message_id: str = "",
+    sender: str = "",
+    payload: Optional[Dict[str, Any]] = None,
+) -> bool:
     """
     Atomically checks whether a Meta message/status key has already been processed
-    and records it if new. Shares state across Gunicorn workers via file lock on Unix.
+    and records it if new. Uses PostgreSQL (`whatsapp_webhook_events`) when available
+    for cross-worker / restart durability, falling back to file-lock / memory.
     Returns True when duplicate, False when new.
     """
     key = (dedup_key or "").strip()
     if not key:
         return False
+
+    pg_result = acquire_durable_event(
+        key,
+        event_type=event_type,
+        message_id=message_id,
+        sender=sender,
+        payload=payload,
+    )
+    if pg_result is not None:
+        return pg_result
 
     now = time.time()
     target_path = state_path or _default_dedup_path()
@@ -304,6 +325,11 @@ def forward_event_to_n8n(
 
     msg_id = event_payload.get("message_id") or "unknown"
     event_type = event_payload.get("event_type") or "unknown"
+    dedup_key = (
+        f"status:{msg_id}:{event_payload.get('status') or ''}"
+        if event_type == "status"
+        else f"msg:{msg_id}"
+    )
 
     if not target_url:
         logger.warning(
@@ -312,6 +338,7 @@ def forward_event_to_n8n(
             event_type,
             msg_id,
         )
+        update_event_forward_status(dedup_key, "failed", "N8N_WHATSAPP_WEBHOOK_URL not configured")
         return False, None
 
     headers = {
@@ -323,6 +350,7 @@ def forward_event_to_n8n(
 
     host = _safe_url_host(target_url)
     max_attempts = 1 + len(retry_delays)
+    last_err_text = ""
 
     for attempt in range(1, max_attempts + 1):
         try:
@@ -340,9 +368,11 @@ def forward_event_to_n8n(
                     msg_id,
                     response.status_code,
                 )
+                update_event_forward_status(dedup_key, "forwarded")
                 return True, response.status_code
 
             if response.status_code in (429,) or response.status_code >= 500:
+                last_err_text = f"HTTP {response.status_code}"
                 logger.warning(
                     "Transient n8n response host=%s event_type=%s message_id=%s status=%s attempt=%s/%s",
                     host,
@@ -360,8 +390,10 @@ def forward_event_to_n8n(
                     msg_id,
                     response.status_code,
                 )
+                update_event_forward_status(dedup_key, "failed", f"HTTP {response.status_code}")
                 return False, response.status_code
         except httpx.RequestError as exc:
+            last_err_text = type(exc).__name__
             logger.warning(
                 "Network error forwarding WhatsApp event host=%s event_type=%s message_id=%s attempt=%s/%s error=%s",
                 host,
@@ -383,6 +415,7 @@ def forward_event_to_n8n(
         event_type,
         msg_id,
     )
+    update_event_forward_status(dedup_key, "failed", last_err_text or "Exhausted retries")
     return False, None
 
 

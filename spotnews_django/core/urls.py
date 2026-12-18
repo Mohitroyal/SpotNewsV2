@@ -19,6 +19,13 @@ from .daily_newspaper_views import (
 from .clipping_views import create_clipping, list_clippings, upload_image, get_clipping_status
 from .live_tv_views import live_tv_studio_status, live_tv_whip_offer, live_tv_studio_end, live_tv_cohost_landing
 from .whatsapp_views import whatsapp_webhook_view
+from .whatsapp_phase2_views import (
+    whatsapp_internal_daily_pdf,
+    whatsapp_internal_daily_scheduler_run,
+    whatsapp_internal_process_image,
+    whatsapp_internal_process_text,
+    whatsapp_internal_submit_done,
+)
 from .reporter_payment_views import (
     get_payment_config,
     create_payment_order,
@@ -127,5 +134,17 @@ urlpatterns = [
     # Meta WhatsApp Cloud API Webhook -> n8n Bridge
     path('whatsapp/webhook/', whatsapp_webhook_view, name='whatsapp_webhook'),
     path('whatsapp/webhook', whatsapp_webhook_view),
+
+    # Internal WhatsApp Phase 2 endpoints called by n8n (X-N8N-Webhook-Secret auth)
+    path('whatsapp/internal/process-text/', whatsapp_internal_process_text, name='whatsapp_internal_process_text'),
+    path('whatsapp/internal/process-text', whatsapp_internal_process_text),
+    path('whatsapp/internal/process-image/', whatsapp_internal_process_image, name='whatsapp_internal_process_image'),
+    path('whatsapp/internal/process-image', whatsapp_internal_process_image),
+    path('whatsapp/internal/submit-done/', whatsapp_internal_submit_done, name='whatsapp_internal_submit_done'),
+    path('whatsapp/internal/submit-done', whatsapp_internal_submit_done),
+    path('whatsapp/internal/daily-pdf/', whatsapp_internal_daily_pdf, name='whatsapp_internal_daily_pdf'),
+    path('whatsapp/internal/daily-pdf', whatsapp_internal_daily_pdf),
+    path('whatsapp/internal/daily-scheduler/run/', whatsapp_internal_daily_scheduler_run, name='whatsapp_internal_daily_scheduler_run'),
+    path('whatsapp/internal/daily-scheduler/run', whatsapp_internal_daily_scheduler_run),
 ]
 

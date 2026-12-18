@@ -1,0 +1,233 @@
+import json
+import os
+from unittest.mock import MagicMock, patch
+
+from django.test import SimpleTestCase
+from django.test.client import Client
+
+from core.services.whatsapp_db_service import clear_phase2_memory_state, get_active_draft, save_active_draft
+from core.services.whatsapp_phase2_service import (
+    identify_reporter_by_phone,
+    lookup_stored_daily_edition,
+    process_whatsapp_image,
+    process_whatsapp_text,
+    run_scheduled_daily_edition,
+    submit_whatsapp_done,
+)
+
+
+def _sample_reporter(**overrides):
+    base = {
+        "authorized": True,
+        "user_id": "11111111-1111-4111-8111-111111111111",
+        "full_name": "Ramesh Reporter",
+        "email": "ramesh@rtiexpress.in",
+        "phone": "919876543210",
+        "district": "Hyderabad",
+        "state": "Telangana",
+        "role": "reporter",
+    }
+    base.update(overrides)
+    return base
+
+
+class WhatsAppPhase2Tests(SimpleTestCase):
+    def setUp(self):
+        self.client = Client()
+        clear_phase2_memory_state()
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "N8N_SHARED_SECRET": "phase2_secret_xyz",
+                "META_WHATSAPP_ACCESS_TOKEN": "meta_test_token_123",
+                "META_WHATSAPP_PHONE_NUMBER_ID": "1588218307699650",
+                "WHATSAPP_DEFAULT_TEMPLATE_ID": "rti_express",
+                "WHATSAPP_DISABLE_CLIPPING_WATCHER": "1",
+            },
+            clear=False,
+        )
+        self.env_patcher.start()
+
+    def tearDown(self):
+        clear_phase2_memory_state()
+        self.env_patcher.stop()
+
+    def test_internal_endpoints_reject_invalid_n8n_secret(self):
+        resp = self.client.post(
+            "/api/whatsapp/internal/process-text/",
+            data=json.dumps({"sender": "919876543210", "text": "Hello"}),
+            content_type="application/json",
+            HTTP_X_N8N_WEBHOOK_SECRET="wrong_secret",
+        )
+        self.assertEqual(resp.status_code, 403)
+
+        pdf_resp = self.client.get(
+            "/api/whatsapp/internal/daily-pdf/",
+            {"edition_date": "2026-12-18"},
+        )
+        self.assertEqual(pdf_resp.status_code, 403)
+
+    def test_unregistered_phone_is_rejected_without_creating_user(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = None
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
+            res = identify_reporter_by_phone("919000011111")
+
+        self.assertFalse(res["authorized"])
+        self.assertEqual(res["reason"], "not_registered")
+
+    def test_text_draft_flow_headline_content_status_and_cancel(self):
+        with patch("core.services.whatsapp_phase2_service.identify_reporter_by_phone", return_value=_sample_reporter()):
+            r1 = process_whatsapp_text("919876543210", "మైనర్ బాలిక అంగీకరించినా పోక్సో కేసు తప్పదు")
+            self.assertTrue(r1["success"])
+            self.assertEqual(r1["updated_field"], "headline")
+            self.assertTrue(r1["draft"]["has_headline"])
+
+            r2 = process_whatsapp_text(
+                "919876543210",
+                "న్యూఢిల్లీ: మైనర్ బాలిక ఇష్టపూర్వకంగా వివాహానికి అంగీకరించినప్పటికీ పోక్సో చట్టం నుంచి తప్పించుకోలేరని ఢిల్లీ హైకోర్టు స్పష్టం చేసింది.",
+            )
+            self.assertTrue(r2["success"])
+            self.assertEqual(r2["updated_field"], "content")
+            self.assertGreater(r2["draft"]["content_word_count"], 5)
+
+            r_status = process_whatsapp_text("919876543210", "STATUS")
+            self.assertEqual(r_status["action"], "DRAFT_STATUS")
+
+            r_cancel = process_whatsapp_text("919876543210", "CANCEL")
+            self.assertEqual(r_cancel["action"], "DRAFT_CLEARED")
+            self.assertFalse(r_cancel["draft"]["has_headline"])
+
+    def test_image_with_full_telugu_caption_stores_media_and_parses_story(self):
+        meta_info = MagicMock()
+        meta_info.status_code = 200
+        meta_info.json.return_value = {
+            "url": "https://lookaside.fbsbx.com/mock-img",
+            "mime_type": "image/jpeg",
+            "file_size": 1024,
+        }
+        img_bin = MagicMock()
+        img_bin.status_code = 200
+        img_bin.content = b"\xff\xd8\xff\xe0MOCKJPEG"
+
+        caption = (
+            "గత ఏడాదితో పోలిస్తే నేరాలు 8.7 శాతం తగ్గాయి\n"
+            "సైబరాబాద్: వార్షిక నేర నివేదికను సీపీ గురువారం మీడియా సమావేశంలో విడుదల చేశారు."
+        )
+
+        with patch("core.services.whatsapp_phase2_service.identify_reporter_by_phone", return_value=_sample_reporter()):
+            with patch("core.services.whatsapp_phase2_service.httpx.get", side_effect=[meta_info, img_bin]):
+                with patch(
+                    "core.services.whatsapp_phase2_service.storage_service.upload_bytes",
+                    return_value="https://example.supabase.co/storage/v1/object/public/newscraft/uploads/wa_test.jpg",
+                ):
+                    res = process_whatsapp_image("919876543210", "MEDIA_555", mime_type="image/jpeg", caption=caption)
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["action"], "IMAGE_SAVED")
+        self.assertTrue(res["caption_saved"])
+        self.assertEqual(res["draft"]["image_count"], 1)
+        self.assertTrue(res["draft"]["has_headline"])
+        self.assertGreater(res["draft"]["content_word_count"], 3)
+
+    def test_submit_done_triggers_existing_clipping_generator_and_clears_draft(self):
+        save_active_draft(
+            {
+                "sender_phone": "919876543210",
+                "headline": "వరంగల్‌లో రోడ్డు మరమ్మతులు ప్రారంభం",
+                "content": "వరంగల్ నగరంలోని ప్రధాన రహదారి మరమ్మతు పనులు శుక్రవారం ప్రారంభమయ్యాయి.",
+                "image_urls": ["https://example.supabase.co/storage/v1/object/public/newscraft/uploads/img1.jpg"],
+            }
+        )
+
+        mock_executor = MagicMock()
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = (1,)
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with patch("core.services.whatsapp_phase2_service.identify_reporter_by_phone", return_value=_sample_reporter()):
+            with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
+                with patch("core.services.whatsapp_phase2_service._get_executors", return_value=(mock_executor, mock_executor)):
+                    with patch("core.services.whatsapp_phase2_service.virtual_room.enqueue_or_admit", return_value=(True, 0, 0)):
+                        res = submit_whatsapp_done("919876543210", message_id="wamid.DONE1")
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["action"], "CLIPPING_QUEUED")
+        self.assertEqual(res["template_id"], "rti_express")
+        self.assertEqual(res["image_count"], 1)
+        mock_executor.submit.assert_called_once()
+        # Draft cleared after queuing clipping
+        post_draft = get_active_draft("919876543210")
+        self.assertEqual(post_draft["headline"], "")
+        self.assertEqual(post_draft["image_urls"], [])
+
+    def test_daily_pdf_lookup_returns_stored_edition_without_regenerating(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = (
+            "ed-101",
+            "2026-12-18",
+            "RTI Express",
+            8,
+            24,
+            "https://example.supabase.co/storage/v1/object/public/newscraft/editions/rti_express-2026-12-18-v1.pdf",
+            1,
+        )
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
+            resp = self.client.get(
+                "/api/whatsapp/internal/daily-pdf/",
+                {"edition_date": "2026-12-18"},
+                HTTP_X_N8N_WEBHOOK_SECRET="phase2_secret_xyz",
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["found"])
+        self.assertIn("rti_express-2026-12-18-v1.pdf", data["pdf_url"])
+        self.assertEqual(data["page_count"], 8)
+
+    def test_daily_scheduler_blocks_duplicate_edition_for_same_date(self):
+        with patch(
+            "core.services.whatsapp_phase2_service.lookup_stored_daily_edition",
+            return_value={"found": True, "pdf_url": "https://example.com/ed.pdf"},
+        ):
+            with patch("core.services.whatsapp_phase2_service.generate_chunked_daily_newspaper_pdf") as mock_gen:
+                res = run_scheduled_daily_edition("2026-12-18")
+
+        self.assertTrue(res["success"])
+        self.assertTrue(res["skipped"])
+        self.assertEqual(res["reason"], "duplicate_edition")
+        mock_gen.assert_not_called()
+
+    def test_daily_scheduler_skips_when_no_approved_articles(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = None
+        mock_cursor.fetchall.return_value = []
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with patch("core.services.whatsapp_phase2_service.lookup_stored_daily_edition", return_value={"found": False}):
+            with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
+                res = run_scheduled_daily_edition("2026-12-18")
+
+        self.assertTrue(res["success"])
+        self.assertTrue(res["skipped"])
+        self.assertEqual(res["reason"], "no_approved_articles")
