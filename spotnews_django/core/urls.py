@@ -17,6 +17,7 @@ from .daily_newspaper_views import (
 )
 
 from .clipping_views import create_clipping, list_clippings, upload_image, get_clipping_status
+from .live_tv_views import live_tv_studio_status, live_tv_whip_offer, live_tv_studio_end, live_tv_cohost_landing
 from .reporter_payment_views import (
     get_payment_config,
     create_payment_order,
@@ -111,5 +112,15 @@ urlpatterns = [
     path('v1/notifications/process-events/', process_notification_events_view),
     path('v1/notifications/tokens', device_tokens_stats_view, name='device_tokens_stats'),
     path('v1/notifications/tokens/', device_tokens_stats_view),
+
+    # Live TV WebRTC WHIP -> Adaptive HLS Studio (Super Admin Only)
+    path('v1/live-tv/studio/status', live_tv_studio_status, name='live_tv_studio_status'),
+    path('v1/live-tv/studio/status/', live_tv_studio_status),
+    path('v1/live-tv/studio/whip-offer', live_tv_whip_offer, name='live_tv_whip_offer'),
+    path('v1/live-tv/studio/whip-offer/', live_tv_whip_offer),
+    path('v1/live-tv/studio/end', live_tv_studio_end, name='live_tv_studio_end'),
+    path('v1/live-tv/studio/end/', live_tv_studio_end),
+    path('live/cohost', live_tv_cohost_landing, name='live_tv_cohost_landing'),
+    path('live/cohost/', live_tv_cohost_landing),
 ]
 
