@@ -18,6 +18,7 @@ from .daily_newspaper_views import (
 
 from .clipping_views import create_clipping, list_clippings, upload_image, get_clipping_status
 from .live_tv_views import live_tv_studio_status, live_tv_whip_offer, live_tv_studio_end, live_tv_cohost_landing
+from .whatsapp_views import whatsapp_webhook_view
 from .reporter_payment_views import (
     get_payment_config,
     create_payment_order,
@@ -122,5 +123,9 @@ urlpatterns = [
     path('v1/live-tv/studio/end/', live_tv_studio_end),
     path('live/cohost', live_tv_cohost_landing, name='live_tv_cohost_landing'),
     path('live/cohost/', live_tv_cohost_landing),
+
+    # Meta WhatsApp Cloud API Webhook -> n8n Bridge
+    path('whatsapp/webhook/', whatsapp_webhook_view, name='whatsapp_webhook'),
+    path('whatsapp/webhook', whatsapp_webhook_view),
 ]
 
