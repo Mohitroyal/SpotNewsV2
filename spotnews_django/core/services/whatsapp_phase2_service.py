@@ -753,6 +753,16 @@ def lookup_stored_daily_edition(edition_date_iso: Optional[str] = None) -> Dict[
     triggering new PDF generation.
     """
     target_date = (edition_date_iso or "").strip() or datetime.now(tz=_IST).strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(target_date, "%Y-%m-%d")
+    except ValueError:
+        return {
+            "found": False,
+            "invalid_date": True,
+            "edition_date": target_date,
+            "pdf_url": None,
+            "reply_text": "Invalid date requested. Please send TODAY PDF, YESTERDAY PDF, or PDF DD-MM-YYYY.",
+        }
 
     try:
         with connection.cursor() as cursor:
