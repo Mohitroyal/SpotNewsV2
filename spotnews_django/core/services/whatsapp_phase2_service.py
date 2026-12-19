@@ -542,7 +542,11 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT status, png_url, is_posted, custom_layout->>'error'
+                    SELECT status,
+                           png_url,
+                           COALESCE(NULLIF(trim(pdf_url), ''), NULLIF(trim(custom_layout->>'pdf_url'), '')) AS resolved_pdf_url,
+                           is_posted,
+                           custom_layout->>'error'
                     FROM clippings
                     WHERE id = %s
                     LIMIT 1;
@@ -553,7 +557,7 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
             if not row:
                 continue
 
-            status_val, png_url, is_posted, err_text = row
+            status_val, png_url, pdf_url, is_posted, err_text = row
             if status_val == "failed" or err_text:
                 send_whatsapp_message(
                     sender_phone,
@@ -566,7 +570,10 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                 )
                 return
 
-            if png_url and str(png_url).strip():
+            png_url_str = str(png_url).strip() if png_url else ""
+            pdf_url_str = str(pdf_url).strip() if pdf_url else ""
+
+            if png_url_str or pdf_url_str:
                 approval_line = (
                     "Published live on RTI Express SpotNews!"
                     if (is_posted or status_val == "approved")
@@ -577,15 +584,42 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                     f"Status: {approval_line}\n"
                     f"Share link: {public_base}/n/{clipping_id}"
                 )
-                sent, _ = send_whatsapp_message(
-                    sender_phone,
-                    {
-                        "type": "image",
-                        "image": {"link": str(png_url).strip(), "caption": caption[:1000]},
-                    },
+                if png_url_str:
+                    sent, _ = send_whatsapp_message(
+                        sender_phone,
+                        {
+                            "type": "image",
+                            "image": {"link": png_url_str, "caption": caption[:1000]},
+                        },
+                    )
+                    if not sent:
+                        logger.warning("Clipping %s completed but WhatsApp image delivery failed.", clipping_id)
+
+                send_pdf_doc = (os.getenv("WHATSAPP_SEND_CLIPPING_PDF_DOC", "true") or "true").strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
                 )
-                if not sent:
-                    logger.warning("Clipping %s completed but WhatsApp delivery failed.", clipping_id)
+                if pdf_url_str and send_pdf_doc:
+                    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", headline or "").strip("-")[:40] or clipping_id[:8]
+                    pdf_doc_caption = (
+                        f"HD uncompressed clipping (PDF) — {headline[:80]}"
+                        if png_url_str
+                        else caption[:1000]
+                    )
+                    pdf_sent, _ = send_whatsapp_message(
+                        sender_phone,
+                        {
+                            "type": "document",
+                            "document": {
+                                "link": pdf_url_str,
+                                "filename": f"RTI-Express-{safe_slug}.pdf",
+                                "caption": pdf_doc_caption,
+                            },
+                        },
+                    )
+                    if not pdf_sent:
+                        logger.warning("Clipping %s HD PDF WhatsApp delivery failed.", clipping_id)
                 return
         except Exception as exc:
             logger.warning("WhatsApp clipping watcher poll error (%s): %s", clipping_id, type(exc).__name__)

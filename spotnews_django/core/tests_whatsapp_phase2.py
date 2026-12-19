@@ -7,6 +7,7 @@ from django.test.client import Client
 
 from core.services.whatsapp_db_service import clear_phase2_memory_state, get_active_draft, save_active_draft
 from core.services.whatsapp_phase2_service import (
+    _watch_clipping_and_deliver_whatsapp,
     identify_reporter_by_phone,
     lookup_stored_daily_edition,
     process_whatsapp_image,
@@ -231,3 +232,39 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertTrue(res["success"])
         self.assertTrue(res["skipped"])
         self.assertEqual(res["reason"], "no_approved_articles")
+
+    def test_clipping_watcher_sends_image_preview_and_hd_pdf_document(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = (
+            "approved",
+            "https://example.supabase.co/storage/v1/object/public/newscraft/clippings/clip123.png",
+            "https://example.supabase.co/storage/v1/object/public/newscraft/clippings/clip123.pdf",
+            True,
+            None,
+        )
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
+            with patch("core.services.whatsapp_phase2_service.time.sleep", return_value=None):
+                with patch(
+                    "core.services.whatsapp_phase2_service.send_whatsapp_message",
+                    return_value=(True, 200),
+                ) as mock_send:
+                    _watch_clipping_and_deliver_whatsapp(
+                        "c4979ca2-2d5c-4f24-bd0f-00939adc55f9",
+                        "919876543210",
+                        "తెలుగు వార్తా శీర్షిక",
+                    )
+
+        self.assertEqual(mock_send.call_count, 2)
+        first_payload = mock_send.call_args_list[0][0][1]
+        second_payload = mock_send.call_args_list[1][0][1]
+        self.assertEqual(first_payload["type"], "image")
+        self.assertIn("/n/c4979ca2-2d5c-4f24-bd0f-00939adc55f9", first_payload["image"]["caption"])
+        self.assertEqual(second_payload["type"], "document")
+        self.assertEqual(second_payload["document"]["filename"], "RTI-Express-c4979ca2.pdf")
+        self.assertIn("clip123.pdf", second_payload["document"]["link"])
