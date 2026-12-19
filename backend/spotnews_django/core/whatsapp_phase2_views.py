@@ -21,6 +21,7 @@ from .services.whatsapp_phase2_service import (
     process_whatsapp_text,
     run_scheduled_daily_edition,
     submit_whatsapp_done,
+    trigger_scheduled_daily_edition_async,
 )
 
 
@@ -139,7 +140,25 @@ def whatsapp_internal_daily_scheduler_run(request):
     if body_err:
         return body_err
 
-    edition_date = (data.get("edition_date") or "").strip() or None
-    result = run_scheduled_daily_edition(edition_date)
+    edition_date = (data.get("edition_date") or request.GET.get("edition_date") or "").strip() or None
+    raw_lookback = data.get("lookback_hours") or request.GET.get("lookback_hours")
+    lookback_hours = None
+    if raw_lookback is not None and str(raw_lookback).strip() != "":
+        try:
+            lookback_hours = int(raw_lookback)
+        except (TypeError, ValueError):
+            return JsonResponse({"success": False, "error": "lookback_hours must be an integer"}, status=400)
+
+    async_flag_raw = data.get("async") if "async" in data else request.GET.get("async")
+    is_async = str(async_flag_raw or "").strip().lower() in ("1", "true", "yes")
+
+    if is_async:
+        result = trigger_scheduled_daily_edition_async(edition_date, lookback_hours=lookback_hours)
+        if not result.get("success"):
+            return JsonResponse(result, status=400)
+        status_code = 202 if result.get("queued") else 200
+        return JsonResponse(result, status=status_code)
+
+    result = run_scheduled_daily_edition(edition_date, lookback_hours=lookback_hours)
     status_code = 200 if result.get("success") else 500
     return JsonResponse(result, status=status_code)

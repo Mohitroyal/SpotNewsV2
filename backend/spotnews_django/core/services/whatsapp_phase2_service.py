@@ -878,14 +878,33 @@ def _resolve_active_publication_branding() -> Tuple[str, str, str]:
     return pub_code, pub_name, RAW_LOGO_DATA_URI
 
 
-def run_scheduled_daily_edition(edition_date_iso: Optional[str] = None) -> Dict[str, Any]:
+def run_scheduled_daily_edition(
+    edition_date_iso: Optional[str] = None,
+    lookback_hours: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     Daily 6:00 AM IST scheduler endpoint handler:
     1. Checks `daily_editions` to enforce max 1 completed edition per date.
-    2. Queries only `is_posted = true AND status = 'approved'` clippings for that IST date.
+    2. Queries only `is_posted = true AND status = 'approved'` clippings.
+       When `edition_date_iso` is omitted (automated 6:00 AM IST cron), defaults
+       to the rolling last 24 hours so yesterday's approved stories appear in
+       today's morning edition. When an explicit date is supplied, filters by that
+       exact IST calendar date (unless `lookback_hours` is explicitly provided).
     3. Reuses existing `generate_chunked_daily_newspaper_pdf`, `storage_service`, and `daily_editions`.
     """
-    target_date = (edition_date_iso or "").strip() or datetime.now(tz=_IST).strftime("%Y-%m-%d")
+    now_ist = datetime.now(tz=_IST)
+    explicit_date = (edition_date_iso or "").strip()
+    target_date = explicit_date or now_ist.strftime("%Y-%m-%d")
+
+    try:
+        datetime.strptime(target_date, "%Y-%m-%d")
+    except ValueError:
+        return {
+            "success": False,
+            "skipped": False,
+            "edition_date": target_date,
+            "message": "Invalid edition_date format. Expected YYYY-MM-DD.",
+        }
 
     existing = lookup_stored_daily_edition(target_date)
     if existing.get("found"):
@@ -897,6 +916,8 @@ def run_scheduled_daily_edition(edition_date_iso: Optional[str] = None) -> Dict[
             "pdf_url": existing.get("pdf_url"),
             "message": f"Edition for {target_date} already exists; skipping duplicate generation.",
         }
+
+    effective_lookback = lookback_hours if lookback_hours is not None else (24 if not explicit_date else None)
 
     articles: List[Dict[str, Any]] = []
     with connection.cursor() as cursor:
@@ -910,22 +931,40 @@ def run_scheduled_daily_edition(edition_date_iso: Optional[str] = None) -> Dict[
             has_captions = False
 
         cap_col = "c.image_captions" if has_captions else "NULL"
-        cursor.execute(
-            f"""
-            SELECT c.id, c.headline, c.article_content,
-                   c.image_url, c.image_urls, c.created_at,
-                   c.user_id, p.full_name, c.state, c.district, {cap_col} AS image_captions
-            FROM clippings c
-            LEFT JOIN profiles p ON c.user_id = p.id
-            WHERE c.is_posted = true AND c.status = 'approved'
-              AND (
-                DATE(c.created_at AT TIME ZONE 'Asia/Kolkata') = %s
-                OR DATE(c.created_at) = %s
-              )
-            ORDER BY c.created_at DESC;
-            """,
-            [target_date, target_date],
-        )
+        if effective_lookback and effective_lookback > 0:
+            window_end = now_ist
+            window_start = window_end - timedelta(hours=int(effective_lookback))
+            cursor.execute(
+                f"""
+                SELECT c.id, c.headline, c.article_content,
+                       c.image_url, c.image_urls, c.created_at,
+                       c.user_id, p.full_name, c.state, c.district, {cap_col} AS image_captions
+                FROM clippings c
+                LEFT JOIN profiles p ON c.user_id = p.id
+                WHERE c.is_posted = true AND c.status = 'approved'
+                  AND c.created_at >= %s
+                  AND c.created_at <= %s
+                ORDER BY c.created_at DESC;
+                """,
+                [window_start, window_end],
+            )
+        else:
+            cursor.execute(
+                f"""
+                SELECT c.id, c.headline, c.article_content,
+                       c.image_url, c.image_urls, c.created_at,
+                       c.user_id, p.full_name, c.state, c.district, {cap_col} AS image_captions
+                FROM clippings c
+                LEFT JOIN profiles p ON c.user_id = p.id
+                WHERE c.is_posted = true AND c.status = 'approved'
+                  AND (
+                    DATE(c.created_at AT TIME ZONE 'Asia/Kolkata') = %s
+                    OR DATE(c.created_at) = %s
+                  )
+                ORDER BY c.created_at DESC;
+                """,
+                [target_date, target_date],
+            )
         for r in cursor.fetchall():
             raw_imgs: List[str] = []
             for u in _parse_list(r[4]) or _parse_list(r[3]):
@@ -1034,4 +1073,75 @@ def run_scheduled_daily_edition(edition_date_iso: Optional[str] = None) -> Dict[
         "page_count": page_count,
         "pdf_url": pdf_url,
         "filename": filename,
+    }
+
+
+def trigger_scheduled_daily_edition_async(
+    edition_date_iso: Optional[str] = None,
+    lookback_hours: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Non-blocking wrapper for external cron triggers (e.g. cron-job.org / Hostinger):
+    validates date and duplicate-edition check immediately, then generates the
+    daily newspaper PDF in a background thread so the caller receives HTTP 202
+    within milliseconds without hitting 30s HTTP timeouts.
+    """
+    now_ist = datetime.now(tz=_IST)
+    explicit_date = (edition_date_iso or "").strip()
+    target_date = explicit_date or now_ist.strftime("%Y-%m-%d")
+
+    try:
+        datetime.strptime(target_date, "%Y-%m-%d")
+    except ValueError:
+        return {
+            "success": False,
+            "queued": False,
+            "edition_date": target_date,
+            "message": "Invalid edition_date format. Expected YYYY-MM-DD.",
+        }
+
+    existing = lookup_stored_daily_edition(target_date)
+    if existing.get("found"):
+        return {
+            "success": True,
+            "queued": False,
+            "skipped": True,
+            "reason": "duplicate_edition",
+            "edition_date": target_date,
+            "pdf_url": existing.get("pdf_url"),
+            "message": f"Edition for {target_date} already exists; skipping duplicate generation.",
+        }
+
+    effective_lookback = lookback_hours if lookback_hours is not None else (24 if not explicit_date else None)
+
+    def _run_bg():
+        try:
+            res = run_scheduled_daily_edition(target_date, lookback_hours=effective_lookback)
+            logger.info(
+                "Async daily edition run finished for %s: success=%s skipped=%s reason=%s",
+                target_date,
+                res.get("success"),
+                res.get("skipped"),
+                res.get("reason", ""),
+            )
+        except Exception as exc:
+            logger.warning("Async daily edition run error (%s): %s", target_date, type(exc).__name__)
+        finally:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    threading.Thread(
+        target=_run_bg,
+        name=f"daily-ed-{target_date}",
+        daemon=True,
+    ).start()
+
+    return {
+        "success": True,
+        "queued": True,
+        "skipped": False,
+        "edition_date": target_date,
+        "message": f"Daily newspaper generation queued for {target_date}.",
     }

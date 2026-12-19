@@ -268,3 +268,41 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertEqual(second_payload["type"], "document")
         self.assertEqual(second_payload["document"]["filename"], "RTI-Express-c4979ca2.pdf")
         self.assertIn("clip123.pdf", second_payload["document"]["link"])
+
+    def test_daily_scheduler_async_endpoint_queues_202_for_free_cron(self):
+        with patch(
+            "core.services.whatsapp_phase2_service.lookup_stored_daily_edition",
+            return_value={"found": False},
+        ):
+            with patch("core.services.whatsapp_phase2_service.threading.Thread") as mock_thread:
+                resp = self.client.post(
+                    "/api/whatsapp/internal/daily-scheduler/run/?async=1",
+                    data=json.dumps({}),
+                    content_type="application/json",
+                    HTTP_X_N8N_WEBHOOK_SECRET="phase2_secret_xyz",
+                )
+
+        self.assertEqual(resp.status_code, 202)
+        data = resp.json()
+        self.assertTrue(data["success"])
+        self.assertTrue(data["queued"])
+        mock_thread.return_value.start.assert_called_once()
+
+    def test_daily_scheduler_default_omitted_date_uses_24h_lookback_window(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = None
+        mock_cursor.fetchall.return_value = []
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with patch("core.services.whatsapp_phase2_service.lookup_stored_daily_edition", return_value={"found": False}):
+            with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
+                res = run_scheduled_daily_edition()
+
+        self.assertTrue(res["success"])
+        self.assertTrue(res["skipped"])
+        executed_sql = mock_cursor.execute.call_args_list[-1][0][0]
+        self.assertIn("c.created_at >=", executed_sql)
