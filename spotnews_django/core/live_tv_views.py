@@ -555,6 +555,31 @@ def _apply_channel_to_root(root: Dict[str, Any], ch: Dict[str, Any]) -> Dict[str
     return out
 
 
+def _is_verified_live_admin_payload(payload: Optional[Dict[str, Any]]) -> bool:
+    if not payload:
+        return False
+    if _is_verified_superadmin_payload(payload):
+        return True
+
+    role = str(payload.get("role") or "").strip().lower()
+    if role == "admin":
+        return True
+
+    user_id = str(payload.get("sub") or payload.get("user_id") or "").strip()
+    if not user_id or user_id.startswith("guest_"):
+        return False
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT role FROM public.profiles WHERE id = %s LIMIT 1", [user_id])
+            row = cursor.fetchone()
+            db_role = str(row[0] or "").strip().lower() if row else ""
+            return db_role in ("admin", "superadmin")
+    except Exception as exc:
+        logger.warning("[LiveTV] Admin DB check failed: %s", exc)
+    return False
+
+
 @csrf_exempt
 @require_http_methods(["POST"])
 def public_live_start(request):
@@ -562,10 +587,12 @@ def public_live_start(request):
     Allow only authenticated Admins or Super Admins to publish a live stream (News or Gaming)
     onto an automatically assigned free channel in app_config.
     """
-    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=True)
+    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=False)
     if not is_valid:
         if err_resp is not None:
             return err_resp
+        return JsonResponse({"success": False, "error": "Only Admins and Super Admins can go live."}, status=403)
+    if not _is_verified_live_admin_payload(payload):
         return JsonResponse({"success": False, "error": "Only Admins and Super Admins can go live."}, status=403)
 
     user_id = str((payload or {}).get("sub") or (payload or {}).get("user_id") or "").strip()
@@ -699,10 +726,12 @@ def public_live_start(request):
 @require_http_methods(["POST"])
 def public_live_stop(request):
     """Stop an Admin/Super Admin's active live channel (Super Admin can stop any channel)."""
-    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=True)
+    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=False)
     if not is_valid:
         if err_resp is not None:
             return err_resp
+        return JsonResponse({"success": False, "error": "Admin access required."}, status=403)
+    if not _is_verified_live_admin_payload(payload):
         return JsonResponse({"success": False, "error": "Admin access required."}, status=403)
 
     user_id = str((payload or {}).get("sub") or (payload or {}).get("user_id") or "").strip()
