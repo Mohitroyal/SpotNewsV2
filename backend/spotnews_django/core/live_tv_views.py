@@ -759,3 +759,284 @@ def public_live_stop(request):
     except Exception as exc:
         logger.exception("[LiveTV] public_live_stop failed: %s", exc)
         return JsonResponse({"success": False, "error": "Could not stop live stream."}, status=500)
+
+
+_ENGAGE_INIT_LOCK = threading.Lock()
+_ENGAGE_TABLES_READY = False
+_SAFE_STREAM_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{3,64}$")
+
+
+def _ensure_live_engagement_tables() -> None:
+    global _ENGAGE_TABLES_READY
+    if _ENGAGE_TABLES_READY:
+        return
+    with _ENGAGE_INIT_LOCK:
+        if _ENGAGE_TABLES_READY:
+            return
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.live_tv_comments (
+                        id BIGSERIAL PRIMARY KEY,
+                        stream_key TEXT NOT NULL,
+                        user_id TEXT,
+                        user_name TEXT NOT NULL,
+                        avatar_url TEXT,
+                        message TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_live_tv_comments_stream ON public.live_tv_comments (stream_key, id DESC)"
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.live_tv_likes (
+                        stream_key TEXT PRIMARY KEY,
+                        like_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+            else:
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS live_tv_comments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        stream_key TEXT NOT NULL,
+                        user_id TEXT,
+                        user_name TEXT NOT NULL,
+                        avatar_url TEXT,
+                        message TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS live_tv_likes (
+                        stream_key TEXT PRIMARY KEY,
+                        like_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+        _ENGAGE_TABLES_READY = True
+
+
+def _clean_stream_key(raw: Any) -> str:
+    s = str(raw or "").strip()
+    return s if _SAFE_STREAM_KEY_RE.match(s) else ""
+
+
+def _comments_table() -> str:
+    return "public.live_tv_comments" if connection.vendor == "postgresql" else "live_tv_comments"
+
+
+def _likes_table() -> str:
+    return "public.live_tv_likes" if connection.vendor == "postgresql" else "live_tv_likes"
+
+
+@require_http_methods(["GET"])
+def live_tv_interactions_state(request):
+    """Fetch recent live comments and current like count for a live stream."""
+    stream_key = _clean_stream_key(request.GET.get("stream_key"))
+    if not stream_key:
+        return JsonResponse({"success": False, "error": "Invalid stream_key."}, status=400)
+
+    try:
+        _ensure_live_engagement_tables()
+        c_table = _comments_table()
+        l_table = _likes_table()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT like_count FROM {l_table} WHERE stream_key = %s LIMIT 1",
+                [stream_key],
+            )
+            like_row = cursor.fetchone()
+            like_count = int(like_row[0]) if like_row and like_row[0] is not None else 0
+
+            cursor.execute(
+                f"""
+                SELECT id, stream_key, user_id, user_name, avatar_url, message, created_at
+                FROM {c_table}
+                WHERE stream_key = %s
+                ORDER BY id DESC
+                LIMIT 60
+                """,
+                [stream_key],
+            )
+            rows = cursor.fetchall() or []
+
+        comments: List[Dict[str, Any]] = []
+        for row in reversed(rows):
+            created = row[6]
+            created_iso = (
+                created.isoformat()
+                if hasattr(created, "isoformat")
+                else str(created or datetime.now(timezone.utc).isoformat())
+            )
+            comments.append(
+                {
+                    "id": str(row[0]),
+                    "stream_key": str(row[1]),
+                    "user_id": str(row[2] or ""),
+                    "user_name": str(row[3] or "Reader"),
+                    "avatar_url": str(row[4] or ""),
+                    "message": str(row[5] or ""),
+                    "created_at": created_iso,
+                }
+            )
+
+        return JsonResponse(
+            {
+                "success": True,
+                "stream_key": stream_key,
+                "like_count": like_count,
+                "comments": comments,
+            }
+        )
+    except Exception as exc:
+        logger.exception("[LiveTV] interactions_state failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not load live interactions."}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def live_tv_post_comment(request):
+    """Save a live comment for a live stream and return the persisted comment record."""
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        return JsonResponse({"success": False, "error": "Invalid JSON body."}, status=400)
+
+    stream_key = _clean_stream_key(body.get("stream_key"))
+    if not stream_key:
+        return JsonResponse({"success": False, "error": "Invalid stream_key."}, status=400)
+
+    message = str(body.get("message") or "").strip()[:300]
+    if not message:
+        return JsonResponse({"success": False, "error": "Comment cannot be empty."}, status=400)
+
+    user_name = str(body.get("user_name") or "").strip()[:60] or "Viewer"
+    user_id = str(body.get("user_id") or "").strip()[:80]
+    avatar_url = str(body.get("avatar_url") or "").strip()[:500]
+    if avatar_url and not avatar_url.startswith("https://"):
+        avatar_url = ""
+
+    # Prefer authenticated user identity when Bearer token is present
+    auth_header = request.headers.get("Authorization") or ""
+    if auth_header.startswith("Bearer "):
+        ok, payload, _ = authenticate_jwt(request, require_admin=False)
+        if ok and payload:
+            jwt_uid = str(payload.get("sub") or payload.get("user_id") or "").strip()
+            if jwt_uid:
+                user_id = jwt_uid
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        _ensure_live_engagement_tables()
+        c_table = _comments_table()
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute(
+                    f"""
+                    INSERT INTO {c_table} (stream_key, user_id, user_name, avatar_url, message, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id, created_at
+                    """,
+                    [stream_key, user_id, user_name, avatar_url, message, now_iso],
+                )
+                ins = cursor.fetchone()
+                comment_id = str(ins[0])
+                created_iso = ins[1].isoformat() if hasattr(ins[1], "isoformat") else now_iso
+            else:
+                cursor.execute(
+                    f"""
+                    INSERT INTO {c_table} (stream_key, user_id, user_name, avatar_url, message, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    [stream_key, user_id, user_name, avatar_url, message, now_iso],
+                )
+                comment_id = str(cursor.lastrowid or int(time.time() * 1000))
+                created_iso = now_iso
+
+        return JsonResponse(
+            {
+                "success": True,
+                "comment": {
+                    "id": comment_id,
+                    "stream_key": stream_key,
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "avatar_url": avatar_url,
+                    "message": message,
+                    "created_at": created_iso,
+                },
+            }
+        )
+    except Exception as exc:
+        logger.exception("[LiveTV] post_comment failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not post live comment."}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def live_tv_send_like(request):
+    """Atomically increment like count for a live stream."""
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        return JsonResponse({"success": False, "error": "Invalid JSON body."}, status=400)
+
+    stream_key = _clean_stream_key(body.get("stream_key"))
+    if not stream_key:
+        return JsonResponse({"success": False, "error": "Invalid stream_key."}, status=400)
+
+    try:
+        delta = int(body.get("count") or 1)
+    except Exception:
+        delta = 1
+    delta = max(1, min(delta, 25))
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    try:
+        _ensure_live_engagement_tables()
+        l_table = _likes_table()
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute(
+                    f"""
+                    INSERT INTO {l_table} (stream_key, like_count, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (stream_key) DO UPDATE
+                      SET like_count = {l_table}.like_count + EXCLUDED.like_count,
+                          updated_at = EXCLUDED.updated_at
+                    RETURNING like_count
+                    """,
+                    [stream_key, delta, now_iso],
+                )
+                like_count = int(cursor.fetchone()[0])
+            else:
+                cursor.execute(
+                    f"SELECT like_count FROM {l_table} WHERE stream_key = %s LIMIT 1",
+                    [stream_key],
+                )
+                row = cursor.fetchone()
+                new_val = (int(row[0]) if row else 0) + delta
+                cursor.execute(
+                    f"""
+                    INSERT INTO {l_table} (stream_key, like_count, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT(stream_key) DO UPDATE SET like_count = excluded.like_count, updated_at = excluded.updated_at
+                    """,
+                    [stream_key, new_val, now_iso],
+                )
+                like_count = new_val
+
+        return JsonResponse({"success": True, "stream_key": stream_key, "like_count": like_count})
+    except Exception as exc:
+        logger.exception("[LiveTV] send_like failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not record live like."}, status=500)
