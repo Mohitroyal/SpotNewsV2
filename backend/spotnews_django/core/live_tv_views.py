@@ -559,18 +559,18 @@ def _apply_channel_to_root(root: Dict[str, Any], ch: Dict[str, Any]) -> Dict[str
 @require_http_methods(["POST"])
 def public_live_start(request):
     """
-    Allow any authenticated player/reporter/admin to publish a live stream (especially
-    mobile Gaming Live) onto an automatically assigned free channel in app_config.
+    Allow only authenticated Admins or Super Admins to publish a live stream (News or Gaming)
+    onto an automatically assigned free channel in app_config.
     """
-    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=False)
+    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=True)
     if not is_valid:
         if err_resp is not None:
             return err_resp
-        return JsonResponse({"success": False, "error": "Please sign in to go live."}, status=401)
+        return JsonResponse({"success": False, "error": "Only Admins and Super Admins can go live."}, status=403)
 
     user_id = str((payload or {}).get("sub") or (payload or {}).get("user_id") or "").strip()
     if not user_id or user_id.startswith("guest_"):
-        return JsonResponse({"success": False, "error": "Sign in with an account to go live."}, status=401)
+        return JsonResponse({"success": False, "error": "Admin account required to go live."}, status=403)
 
     try:
         body = json.loads(request.body.decode("utf-8") or "{}")
@@ -589,8 +589,6 @@ def public_live_start(request):
         return JsonResponse({"success": False, "error": "Stream URL must use HTTPS."}, status=400)
 
     category = "gaming" if str(body.get("category") or "gaming").strip().lower() == "gaming" else "news"
-    if category == "news" and not _is_verified_superadmin_payload(payload):
-        category = "gaming"
 
     game_name = str(body.get("game_name") or "").strip()[:48]
     default_title_en = f"{game_name} Live" if (category == "gaming" and game_name) else ("Gaming Live" if category == "gaming" else "RTI Express Live TV")
@@ -700,12 +698,12 @@ def public_live_start(request):
 @csrf_exempt
 @require_http_methods(["POST"])
 def public_live_stop(request):
-    """Stop a user's own active live channel (or a specific channel for Super Admin)."""
-    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=False)
+    """Stop an Admin/Super Admin's active live channel (Super Admin can stop any channel)."""
+    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=True)
     if not is_valid:
         if err_resp is not None:
             return err_resp
-        return JsonResponse({"success": False, "error": "Authentication required."}, status=401)
+        return JsonResponse({"success": False, "error": "Admin access required."}, status=403)
 
     user_id = str((payload or {}).get("sub") or (payload or {}).get("user_id") or "").strip()
     is_super = _is_verified_superadmin_payload(payload)
