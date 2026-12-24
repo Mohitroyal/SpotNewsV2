@@ -419,29 +419,80 @@ def forward_event_to_n8n(
     return False, None
 
 
+def _is_direct_mode_enabled() -> bool:
+    raw = os.getenv("WHATSAPP_DIRECT_MODE", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
 def forward_events_batch(events: Iterable[Dict[str, Any]]) -> None:
-    """Forwards a batch of normalized events sequentially inside a background worker."""
-    for event in events:
-        try:
-            forward_event_to_n8n(event)
-        except Exception as exc:
-            logger.exception(
-                "Unexpected error forwarding WhatsApp event message_id=%s: %s",
-                event.get("message_id"),
-                type(exc).__name__,
+    """
+    Processes normalized WhatsApp events in a background worker:
+    - When `WHATSAPP_DIRECT_MODE` is enabled (default), routes messages directly
+      in Django (`handle_normalized_whatsapp_event`) and replies straight to Meta
+      Cloud API without requiring n8n.
+    - When `WHATSAPP_DIRECT_MODE=false` (legacy) or `WHATSAPP_ALSO_FORWARD_TO_N8N=true`,
+      forwards events to `N8N_WHATSAPP_WEBHOOK_URL`.
+    """
+    direct_mode = _is_direct_mode_enabled()
+    also_forward_n8n = os.getenv("WHATSAPP_ALSO_FORWARD_TO_N8N", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+    try:
+        for event in events:
+            msg_id = event.get("message_id") or "unknown"
+            event_type = event.get("event_type") or "unknown"
+            dedup_key = (
+                f"status:{msg_id}:{event.get('status') or ''}"
+                if event_type == "status"
+                else f"msg:{msg_id}"
             )
+            try:
+                if direct_mode:
+                    if event_type == "message":
+                        from .whatsapp_phase2_service import handle_normalized_whatsapp_event
+
+                        res = handle_normalized_whatsapp_event(event)
+                        update_event_forward_status(
+                            dedup_key,
+                            "processed" if res.get("reply_sent", True) else "failed",
+                            "" if res.get("reply_sent", True) else f"reply_status={res.get('reply_status_code')}",
+                        )
+                    else:
+                        update_event_forward_status(dedup_key, "processed")
+
+                    if also_forward_n8n and os.getenv("N8N_WHATSAPP_WEBHOOK_URL", "").strip():
+                        forward_event_to_n8n(event)
+                else:
+                    forward_event_to_n8n(event)
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected error handling WhatsApp event message_id=%s: %s",
+                    msg_id,
+                    type(exc).__name__,
+                )
+                update_event_forward_status(dedup_key, "failed", type(exc).__name__)
+    finally:
+        try:
+            from django.db import connection
+
+            connection.close()
+        except Exception:
+            pass
 
 
 def dispatch_events_async(events: List[Dict[str, Any]]) -> None:
     """
-    Launches background forwarding so the Meta webhook returns HTTP 200 immediately.
+    Launches background event processing/forwarding so the Meta webhook returns HTTP 200 immediately.
     """
     if not events:
         return
     worker = threading.Thread(
         target=forward_events_batch,
         args=(list(events),),
-        name="wa-n8n-forwarder",
+        name="wa-event-worker",
         daemon=True,
     )
     worker.start()

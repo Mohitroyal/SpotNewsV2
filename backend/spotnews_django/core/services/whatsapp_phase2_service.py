@@ -1145,3 +1145,166 @@ def trigger_scheduled_daily_edition_async(
         "edition_date": target_date,
         "message": f"Daily newspaper generation queued for {target_date}.",
     }
+
+
+_DONE_CMD_RE = re.compile(r"^DONE[.!]?$", re.IGNORECASE)
+_TODAY_PDF_RE = re.compile(r"^(?:TODAY\s*(?:PDF|NEWSPAPER|EPAPER)|PDF\s*TODAY)$", re.IGNORECASE)
+_YESTERDAY_PDF_RE = re.compile(r"^(?:YESTERDAY\s*(?:PDF|NEWSPAPER|EPAPER)|PDF\s*YESTERDAY)$", re.IGNORECASE)
+_SPECIFIC_PDF_ISO_RE = re.compile(r"^PDF\s+(\d{4})[-/](\d{1,2})[-/](\d{1,2})$", re.IGNORECASE)
+_SPECIFIC_PDF_DMY_RE = re.compile(r"^PDF\s+(\d{1,2})[-/](\d{1,2})[-/](\d{4})$", re.IGNORECASE)
+
+
+def parse_pdf_request_date(raw_text: str) -> Tuple[bool, Optional[str], Optional[str]]:
+    """
+    Parses `TODAY PDF`, `YESTERDAY PDF`, `PDF DD-MM-YYYY`, or `PDF YYYY-MM-DD`
+    in Asia/Kolkata timezone.
+    Returns (is_pdf_command, resolved_iso_date, error_message).
+    """
+    upper = re.sub(r"\s+", " ", (raw_text or "").strip()).upper()
+    if not upper:
+        return False, None, None
+
+    today_ist = datetime.now(tz=_IST).date()
+    if _TODAY_PDF_RE.match(upper):
+        return True, today_ist.strftime("%Y-%m-%d"), None
+    if _YESTERDAY_PDF_RE.match(upper):
+        return True, (today_ist - timedelta(days=1)).strftime("%Y-%m-%d"), None
+
+    iso_m = _SPECIFIC_PDF_ISO_RE.match(upper)
+    dmy_m = _SPECIFIC_PDF_DMY_RE.match(upper)
+    if iso_m or dmy_m:
+        if iso_m:
+            yyyy, mm, dd = int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3))
+        else:
+            dd, mm, yyyy = int(dmy_m.group(1)), int(dmy_m.group(2)), int(dmy_m.group(3))
+        try:
+            parsed = datetime(yyyy, mm, dd)
+            return True, parsed.strftime("%Y-%m-%d"), None
+        except ValueError:
+            return (
+                True,
+                None,
+                "Invalid calendar date requested. Use TODAY PDF, YESTERDAY PDF, or PDF DD-MM-YYYY.",
+            )
+
+    return False, None, None
+
+
+def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Processes a normalized WhatsApp message event directly inside Django (without
+    requiring n8n), executing existing Phase 2 logic and sending the outbound reply
+    directly via Meta Cloud API.
+    """
+    if not isinstance(event_payload, dict):
+        return {"success": False, "action": "INVALID_EVENT"}
+
+    if (event_payload.get("event_type") or "").strip().lower() != "message":
+        return {"success": True, "action": "IGNORED_NON_MESSAGE"}
+
+    raw_sender = str(event_payload.get("sender") or "").strip()
+    full_phone, last_10 = normalize_phone_digits(raw_sender)
+    if len(last_10) < 10:
+        return {"success": False, "action": "INVALID_SENDER"}
+
+    message_id = str(event_payload.get("message_id") or "").strip()
+    msg_type = str(event_payload.get("message_type") or "unknown").strip().lower()
+    raw_text = str(event_payload.get("text") or "").strip()
+    media_id = str(event_payload.get("media_id") or "").strip()
+    mime_type = str(event_payload.get("mime_type") or "").strip().lower() or None
+
+    if msg_type == "image":
+        if not media_id:
+            reply_payload = {
+                "type": "text",
+                "text": {"body": "Image could not be read (missing media ID). Please resend the photo."},
+            }
+            sent, status_code = send_whatsapp_message(full_phone, reply_payload)
+            return {"success": False, "action": "MISSING_MEDIA_ID", "reply_sent": sent, "status_code": status_code}
+
+        res = process_whatsapp_image(
+            full_phone,
+            media_id,
+            mime_type=mime_type,
+            caption=raw_text or None,
+            message_id=message_id,
+        )
+        reply_text = res.get("reply_text") or "Processed image."
+        sent, status_code = send_whatsapp_message(
+            res.get("recipient") or full_phone,
+            {"type": "text", "text": {"body": reply_text}},
+        )
+        return {**res, "reply_sent": sent, "reply_status_code": status_code}
+
+    if msg_type == "text":
+        if not raw_text:
+            return {"success": False, "action": "EMPTY_TEXT"}
+
+        if _DONE_CMD_RE.match(re.sub(r"\s+", " ", raw_text)):
+            res = submit_whatsapp_done(full_phone, message_id=message_id)
+            sent, status_code = send_whatsapp_message(
+                res.get("recipient") or full_phone,
+                {"type": "text", "text": {"body": res.get("reply_text") or "Submitted."}},
+            )
+            return {**res, "reply_sent": sent, "reply_status_code": status_code}
+
+        is_pdf_cmd, target_date_iso, date_err = parse_pdf_request_date(raw_text)
+        if is_pdf_cmd:
+            if date_err or not target_date_iso:
+                sent, status_code = send_whatsapp_message(
+                    full_phone,
+                    {"type": "text", "text": {"body": date_err or "Invalid date requested."}},
+                )
+                return {
+                    "success": False,
+                    "action": "PDF_INVALID_DATE",
+                    "recipient": full_phone,
+                    "reply_sent": sent,
+                    "reply_status_code": status_code,
+                }
+
+            pdf_res = lookup_stored_daily_edition(target_date_iso)
+            if pdf_res.get("found") and pdf_res.get("pdf_url"):
+                sent, status_code = send_whatsapp_message(
+                    full_phone,
+                    {
+                        "type": "document",
+                        "document": {
+                            "link": pdf_res["pdf_url"],
+                            "filename": pdf_res.get("filename") or f"RTI-Express-{target_date_iso}.pdf",
+                            "caption": pdf_res.get("reply_text") or f"RTI Express Daily E-Paper ({target_date_iso})",
+                        },
+                    },
+                )
+                return {**pdf_res, "action": "PDF_SENT", "recipient": full_phone, "reply_sent": sent, "reply_status_code": status_code}
+
+            sent, status_code = send_whatsapp_message(
+                full_phone,
+                {"type": "text", "text": {"body": pdf_res.get("reply_text") or "Edition not published yet."}},
+            )
+            return {**pdf_res, "action": "PDF_UNAVAILABLE", "recipient": full_phone, "reply_sent": sent, "reply_status_code": status_code}
+
+        res = process_whatsapp_text(full_phone, raw_text, message_id=message_id)
+        sent, status_code = send_whatsapp_message(
+            res.get("recipient") or full_phone,
+            {"type": "text", "text": {"body": res.get("reply_text") or "Saved."}},
+        )
+        return {**res, "reply_sent": sent, "reply_status_code": status_code}
+
+    unsupported_reply = (
+        f"Message type ({msg_type or 'unknown'}) is not supported.\n"
+        "To submit news: send headline, news body, photos, then reply DONE.\n"
+        "To get e-paper PDF: reply TODAY PDF, YESTERDAY PDF, or PDF DD-MM-YYYY."
+    )
+    sent, status_code = send_whatsapp_message(
+        full_phone,
+        {"type": "text", "text": {"body": unsupported_reply}},
+    )
+    return {
+        "success": True,
+        "action": "UNSUPPORTED_TYPE",
+        "recipient": full_phone,
+        "reply_text": unsupported_reply,
+        "reply_sent": sent,
+        "reply_status_code": status_code,
+    }

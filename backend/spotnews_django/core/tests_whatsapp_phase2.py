@@ -8,13 +8,16 @@ from django.test.client import Client
 from core.services.whatsapp_db_service import clear_phase2_memory_state, get_active_draft, save_active_draft
 from core.services.whatsapp_phase2_service import (
     _watch_clipping_and_deliver_whatsapp,
+    handle_normalized_whatsapp_event,
     identify_reporter_by_phone,
     lookup_stored_daily_edition,
+    parse_pdf_request_date,
     process_whatsapp_image,
     process_whatsapp_text,
     run_scheduled_daily_edition,
     submit_whatsapp_done,
 )
+from core.services.whatsapp_webhook_service import forward_events_batch
 
 
 def _sample_reporter(**overrides):
@@ -306,3 +309,83 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertTrue(res["skipped"])
         executed_sql = mock_cursor.execute.call_args_list[-1][0][0]
         self.assertIn("c.created_at >=", executed_sql)
+
+    def test_direct_mode_pdf_command_parsing_and_document_reply(self):
+        is_cmd, iso_date, err = parse_pdf_request_date("PDF 18-12-2026")
+        self.assertTrue(is_cmd)
+        self.assertEqual(iso_date, "2026-12-18")
+        self.assertIsNone(err)
+
+        is_cmd_bad, iso_bad, err_bad = parse_pdf_request_date("PDF 31-02-2026")
+        self.assertTrue(is_cmd_bad)
+        self.assertIsNone(iso_bad)
+        self.assertIn("Invalid calendar date", err_bad)
+
+        pdf_event = {
+            "event_type": "message",
+            "message_id": "wamid.DIRECT_PDF1",
+            "sender": "919876543210",
+            "message_type": "text",
+            "text": "PDF 18-12-2026",
+        }
+        with (
+            patch(
+                "core.services.whatsapp_phase2_service.lookup_stored_daily_edition",
+                return_value={
+                    "found": True,
+                    "edition_date": "2026-12-18",
+                    "pdf_url": "https://example.supabase.co/storage/v1/object/public/newscraft/editions/epaper.pdf",
+                    "filename": "RTI-Express-2026-12-18-v1.pdf",
+                    "reply_text": "RTI Express Daily E-Paper (2026-12-18) — 8 pages.",
+                },
+            ),
+            patch("core.services.whatsapp_phase2_service.send_whatsapp_message", return_value=(True, 200)) as mock_send,
+        ):
+            res = handle_normalized_whatsapp_event(pdf_event)
+
+        self.assertEqual(res["action"], "PDF_SENT")
+        self.assertTrue(res["reply_sent"])
+        sent_payload = mock_send.call_args[0][1]
+        self.assertEqual(sent_payload["type"], "document")
+        self.assertEqual(sent_payload["document"]["filename"], "RTI-Express-2026-12-18-v1.pdf")
+
+    def test_direct_mode_handles_text_done_image_and_unsupported_without_n8n(self):
+        events = [
+            {
+                "event_type": "message",
+                "message_id": "wamid.D1",
+                "sender": "919876543210",
+                "message_type": "text",
+                "text": "Road work started",
+            },
+            {
+                "event_type": "message",
+                "message_id": "wamid.D2",
+                "sender": "919876543210",
+                "message_type": "text",
+                "text": "DONE",
+            },
+            {
+                "event_type": "message",
+                "message_id": "wamid.D3",
+                "sender": "919876543210",
+                "message_type": "sticker",
+                "text": None,
+            },
+        ]
+
+        with (
+            patch.dict("os.environ", {"WHATSAPP_DIRECT_MODE": "true", "N8N_WHATSAPP_WEBHOOK_URL": ""}),
+            patch("core.services.whatsapp_phase2_service.identify_reporter_by_phone", return_value=_sample_reporter()),
+            patch("core.services.whatsapp_phase2_service.submit_whatsapp_done", return_value={"success": True, "recipient": "919876543210", "reply_text": "News submitted."}) as mock_done,
+            patch("core.services.whatsapp_phase2_service.send_whatsapp_message", return_value=(True, 200)) as mock_send,
+            patch("core.services.whatsapp_webhook_service.forward_event_to_n8n") as mock_n8n,
+            patch("core.services.whatsapp_webhook_service.update_event_forward_status") as mock_status,
+        ):
+            forward_events_batch(events)
+
+        mock_n8n.assert_not_called()
+        mock_done.assert_called_once()
+        self.assertEqual(mock_send.call_count, 3)
+        self.assertIn("not supported", mock_send.call_args_list[2][0][1]["text"]["body"])
+        self.assertEqual(mock_status.call_count, 3)
