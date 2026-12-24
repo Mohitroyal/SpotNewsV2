@@ -2,13 +2,15 @@ import html
 import json
 import logging
 import os
+import re
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import jwt
-from django.db import connection
+from django.db import connection, transaction
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
@@ -415,3 +417,626 @@ def live_tv_cohost_landing(request):
 </body>
 </html>"""
     return HttpResponse(body, content_type="text/html; charset=utf-8")
+
+
+_LIVE_CONFIG_KEY = "live_tv_config"
+_LIVE_CONFIG_LOCK_ID = 918273645
+_WEBRTC_URL_RE = re.compile(r"^webrtc://[A-Za-z0-9._-]+$")
+
+
+def _channel_num(ch_id: Optional[str]) -> int:
+    m = re.match(r"^ch(\d+)$", str(ch_id or "").strip(), re.IGNORECASE)
+    return int(m.group(1)) if m else 10**9
+
+
+def _has_playable_stream_dict(ch: Dict[str, Any]) -> bool:
+    st = str(ch.get("stream_type") or "hls").strip().lower()
+    url = str(ch.get("stream_url") or "").strip()
+    fb = str(ch.get("fallback_youtube_url") or "").strip()
+    if st == "webrtc":
+        return bool(_WEBRTC_URL_RE.match(url) or fb.startswith("https://"))
+    if st == "youtube":
+        return url.startswith("https://")
+    return url.startswith("https://") or fb.startswith("https://")
+
+
+def _load_live_tv_config_locked(cursor) -> Dict[str, Any]:
+    if connection.vendor == "postgresql":
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_LIVE_CONFIG_LOCK_ID])
+    cursor.execute(
+        "SELECT config_value FROM public.app_config WHERE config_key = %s LIMIT 1",
+        [_LIVE_CONFIG_KEY],
+    )
+    row = cursor.fetchone()
+    raw: Any = {}
+    if row and row[0]:
+        try:
+            raw = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        except Exception:
+            raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    return raw
+
+
+def _save_live_tv_config_locked(cursor, cfg: Dict[str, Any]) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cfg["updated_at"] = now_iso
+    payload_str = json.dumps(cfg, ensure_ascii=False)
+    cursor.execute(
+        """
+        INSERT INTO public.app_config (config_key, config_value, updated_at)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (config_key) DO UPDATE
+          SET config_value = EXCLUDED.config_value,
+              updated_at = EXCLUDED.updated_at
+        """,
+        [_LIVE_CONFIG_KEY, payload_str, now_iso],
+    )
+
+
+def _broadcast_live_tv_config(cfg: Dict[str, Any]) -> None:
+    sb_url = (os.getenv("SUPABASE_URL") or "https://rffrqokpnqoycpozrjuc.supabase.co").strip().rstrip("/")
+    sb_key = (
+        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or os.getenv("SUPABASE_ANON_KEY")
+        or "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJmZnJxb2twbnFveWNwb3pyanVjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg5NDE4MjUsImV4cCI6MjA5NDUxNzgyNX0.9BcRAPuhoK1C6SMeUvexABXp5HW2dfEJbdcRT_2FiL4"
+    ).strip()
+    if not sb_url or not sb_key:
+        return
+    try:
+        httpx.post(
+            f"{sb_url}/realtime/v1/api/broadcast",
+            headers={
+                "apikey": sb_key,
+                "Authorization": f"Bearer {sb_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "messages": [
+                    {
+                        "topic": "spotnews-live-tv-global",
+                        "event": "config-changed",
+                        "payload": cfg,
+                        "private": False,
+                    }
+                ]
+            },
+            timeout=3.5,
+        )
+    except Exception:
+        pass
+
+
+def _resolve_host_display_name(payload: Dict[str, Any], user_id: str, requested_name: str) -> str:
+    if requested_name:
+        return requested_name[:80]
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT full_name, first_name, email FROM public.profiles WHERE id = %s LIMIT 1",
+                [user_id],
+            )
+            row = cursor.fetchone()
+            if row:
+                name = str(row[0] or row[1] or "").strip()
+                if name:
+                    return name[:80]
+                if row[2]:
+                    return str(row[2]).split("@")[0][:80]
+    except Exception:
+        pass
+    email = str(payload.get("email") or "").strip()
+    if email:
+        return email.split("@")[0][:80]
+    return "SpotNews Player"
+
+
+def _apply_channel_to_root(root: Dict[str, Any], ch: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(root)
+    out.update(
+        {
+            "is_live": bool(ch.get("is_live")),
+            "stream_type": str(ch.get("stream_type") or "webrtc"),
+            "stream_url": str(ch.get("stream_url") or ""),
+            "fallback_youtube_url": str(ch.get("fallback_youtube_url") or ""),
+            "title_te": str(ch.get("title_te") or "RTI Express లైవ్ టీవీ"),
+            "title_en": str(ch.get("title_en") or "RTI Express Live TV"),
+            "ticker_te": str(ch.get("ticker_te") or ""),
+            "ticker_en": str(ch.get("ticker_en") or ""),
+            "poster_url": str(ch.get("poster_url") or ""),
+            "category": str(ch.get("category") or "news"),
+            "game_name": str(ch.get("game_name") or ""),
+            "host_user_id": ch.get("host_user_id"),
+            "host_name": ch.get("host_name"),
+            "started_at": ch.get("started_at"),
+        }
+    )
+    return out
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_live_start(request):
+    """
+    Allow only authenticated Admins or Super Admins to publish a live stream (News or Gaming)
+    onto an automatically assigned free channel in app_config.
+    """
+    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=True)
+    if not is_valid:
+        if err_resp is not None:
+            return err_resp
+        return JsonResponse({"success": False, "error": "Only Admins and Super Admins can go live."}, status=403)
+
+    user_id = str((payload or {}).get("sub") or (payload or {}).get("user_id") or "").strip()
+    if not user_id or user_id.startswith("guest_"):
+        return JsonResponse({"success": False, "error": "Admin account required to go live."}, status=403)
+
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        return JsonResponse({"success": False, "error": "Invalid JSON body."}, status=400)
+
+    stream_type = str(body.get("stream_type") or "webrtc").strip().lower()
+    if stream_type not in ("webrtc", "hls", "youtube"):
+        return JsonResponse({"success": False, "error": "Unsupported stream_type."}, status=400)
+
+    stream_url = str(body.get("stream_url") or "").strip()
+    if stream_type == "webrtc":
+        if not _WEBRTC_URL_RE.match(stream_url):
+            return JsonResponse({"success": False, "error": "Invalid WebRTC room URL."}, status=400)
+    elif not stream_url.startswith("https://"):
+        return JsonResponse({"success": False, "error": "Stream URL must use HTTPS."}, status=400)
+
+    category = "gaming" if str(body.get("category") or "gaming").strip().lower() == "gaming" else "news"
+
+    game_name = str(body.get("game_name") or "").strip()[:48]
+    default_title_en = f"{game_name} Live" if (category == "gaming" and game_name) else ("Gaming Live" if category == "gaming" else "RTI Express Live TV")
+    default_title_te = f"{game_name} గేమింగ్ లైవ్" if (category == "gaming" and game_name) else ("గేమింగ్ లైవ్" if category == "gaming" else "RTI Express లైవ్ టీవీ")
+
+    title_en = str(body.get("title_en") or "").strip()[:120] or default_title_en
+    title_te = str(body.get("title_te") or "").strip()[:120] or title_en or default_title_te
+    ticker_en = str(body.get("ticker_en") or "").strip()[:180]
+    ticker_te = str(body.get("ticker_te") or "").strip()[:180]
+    host_name = _resolve_host_display_name(payload or {}, user_id, str(body.get("host_name") or "").strip())
+    requested_channel_id = str(body.get("channel_id") or "").strip()
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                root = _load_live_tv_config_locked(cursor)
+                raw_extras = root.get("channels") if isinstance(root.get("channels"), list) else []
+
+                by_id: Dict[str, Dict[str, Any]] = {}
+                for idx, entry in enumerate(raw_extras):
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get("id") or f"ch{idx + 2}").strip()
+                    if cid == "ch1":
+                        continue
+                    by_id[cid] = dict(entry, id=cid)
+
+                ch1_live = bool(root.get("is_live")) and _has_playable_stream_dict(root)
+                live_nums = set()
+                if ch1_live:
+                    live_nums.add(1)
+                for cid, entry in by_id.items():
+                    if bool(entry.get("is_live")) and _has_playable_stream_dict(entry):
+                        live_nums.add(_channel_num(cid))
+
+                target_num: Optional[int] = None
+                if requested_channel_id and requested_channel_id != "auto":
+                    req_num = _channel_num(requested_channel_id)
+                    if req_num == 1:
+                        if not ch1_live or str(root.get("host_user_id") or "") == user_id:
+                            target_num = 1
+                    elif req_num < 10**9:
+                        existing = by_id.get(f"ch{req_num}")
+                        if not existing or not bool(existing.get("is_live")) or str(existing.get("host_user_id") or "") == user_id:
+                            target_num = req_num
+
+                if target_num is None:
+                    candidate = 1
+                    while candidate in live_nums:
+                        candidate += 1
+                    target_num = candidate
+
+                assigned_id = f"ch{target_num}"
+                new_channel: Dict[str, Any] = {
+                    "id": assigned_id,
+                    "label_te": f"ఛానల్ {target_num}",
+                    "label_en": f"Channel {target_num}",
+                    "is_live": True,
+                    "stream_type": stream_type,
+                    "stream_url": stream_url,
+                    "fallback_youtube_url": str(body.get("fallback_youtube_url") or "").strip(),
+                    "title_te": title_te,
+                    "title_en": title_en,
+                    "ticker_te": ticker_te,
+                    "ticker_en": ticker_en,
+                    "poster_url": "",
+                    "category": category,
+                    "game_name": game_name,
+                    "host_user_id": user_id,
+                    "host_name": host_name,
+                    "started_at": now_iso,
+                }
+
+                if assigned_id == "ch1":
+                    next_extras = [
+                        c for c in sorted(by_id.values(), key=lambda x: _channel_num(x.get("id")))
+                        if bool(c.get("is_live")) and _has_playable_stream_dict(c)
+                    ]
+                    root = _apply_channel_to_root(root, new_channel)
+                    root["channels"] = next_extras
+                else:
+                    by_id[assigned_id] = new_channel
+                    next_extras = [
+                        c for c in sorted(by_id.values(), key=lambda x: _channel_num(x.get("id")))
+                        if bool(c.get("is_live")) and _has_playable_stream_dict(c)
+                    ]
+                    if "is_live" not in root:
+                        root = _apply_channel_to_root(root, {"is_live": False})
+                    root["channels"] = next_extras
+
+                _save_live_tv_config_locked(cursor, root)
+
+        _broadcast_live_tv_config(root)
+        return JsonResponse(
+            {
+                "success": True,
+                "assigned_channel_id": assigned_id,
+                "config": root,
+            }
+        )
+    except Exception as exc:
+        logger.exception("[LiveTV] public_live_start failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not publish live stream."}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def public_live_stop(request):
+    """Stop an Admin/Super Admin's active live channel (Super Admin can stop any channel)."""
+    is_valid, payload, err_resp = authenticate_jwt(request, require_admin=True)
+    if not is_valid:
+        if err_resp is not None:
+            return err_resp
+        return JsonResponse({"success": False, "error": "Admin access required."}, status=403)
+
+    user_id = str((payload or {}).get("sub") or (payload or {}).get("user_id") or "").strip()
+    is_super = _is_verified_superadmin_payload(payload)
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        body = {}
+
+    target_channel_id = str(body.get("channel_id") or "").strip()
+    target_room_id = str(body.get("room_id") or "").strip()
+    target_stream_url = f"webrtc://{target_room_id}" if target_room_id else ""
+
+    def _matches_target(ch_obj: Dict[str, Any], cid: str) -> bool:
+        owner = str(ch_obj.get("host_user_id") or "").strip()
+        if not is_super and owner != user_id:
+            return False
+        if target_stream_url:
+            return str(ch_obj.get("stream_url") or "").strip() == target_stream_url
+        if target_channel_id:
+            return cid == target_channel_id
+        return owner == user_id
+
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                root = _load_live_tv_config_locked(cursor)
+                raw_extras = root.get("channels") if isinstance(root.get("channels"), list) else []
+
+                if bool(root.get("is_live")) and _matches_target(root, "ch1"):
+                    root["is_live"] = False
+                    root["host_user_id"] = None
+                    root["host_name"] = None
+                    root["started_at"] = None
+
+                kept_extras: List[Dict[str, Any]] = []
+                for idx, entry in enumerate(raw_extras):
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get("id") or f"ch{idx + 2}").strip()
+                    if cid == "ch1":
+                        continue
+                    if _matches_target(entry, cid):
+                        continue
+                    if bool(entry.get("is_live")) and _has_playable_stream_dict(entry):
+                        kept_extras.append(dict(entry, id=cid))
+
+                kept_extras.sort(key=lambda x: _channel_num(x.get("id")))
+                root["channels"] = kept_extras
+                _save_live_tv_config_locked(cursor, root)
+
+        _broadcast_live_tv_config(root)
+        return JsonResponse({"success": True, "config": root})
+    except Exception as exc:
+        logger.exception("[LiveTV] public_live_stop failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not stop live stream."}, status=500)
+
+
+_ENGAGE_INIT_LOCK = threading.Lock()
+_ENGAGE_TABLES_READY = False
+_SAFE_STREAM_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{3,64}$")
+
+
+def _ensure_live_engagement_tables() -> None:
+    global _ENGAGE_TABLES_READY
+    if _ENGAGE_TABLES_READY:
+        return
+    with _ENGAGE_INIT_LOCK:
+        if _ENGAGE_TABLES_READY:
+            return
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.live_tv_comments (
+                        id BIGSERIAL PRIMARY KEY,
+                        stream_key TEXT NOT NULL,
+                        user_id TEXT,
+                        user_name TEXT NOT NULL,
+                        avatar_url TEXT,
+                        message TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_live_tv_comments_stream ON public.live_tv_comments (stream_key, id DESC)"
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.live_tv_likes (
+                        stream_key TEXT PRIMARY KEY,
+                        like_count BIGINT NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                    """
+                )
+            else:
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS live_tv_comments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        stream_key TEXT NOT NULL,
+                        user_id TEXT,
+                        user_name TEXT NOT NULL,
+                        avatar_url TEXT,
+                        message TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS live_tv_likes (
+                        stream_key TEXT PRIMARY KEY,
+                        like_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+        _ENGAGE_TABLES_READY = True
+
+
+def _clean_stream_key(raw: Any) -> str:
+    s = str(raw or "").strip()
+    return s if _SAFE_STREAM_KEY_RE.match(s) else ""
+
+
+def _comments_table() -> str:
+    return "public.live_tv_comments" if connection.vendor == "postgresql" else "live_tv_comments"
+
+
+def _likes_table() -> str:
+    return "public.live_tv_likes" if connection.vendor == "postgresql" else "live_tv_likes"
+
+
+@require_http_methods(["GET"])
+def live_tv_interactions_state(request):
+    """Fetch recent live comments and current like count for a live stream."""
+    stream_key = _clean_stream_key(request.GET.get("stream_key"))
+    if not stream_key:
+        return JsonResponse({"success": False, "error": "Invalid stream_key."}, status=400)
+
+    try:
+        _ensure_live_engagement_tables()
+        c_table = _comments_table()
+        l_table = _likes_table()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT like_count FROM {l_table} WHERE stream_key = %s LIMIT 1",
+                [stream_key],
+            )
+            like_row = cursor.fetchone()
+            like_count = int(like_row[0]) if like_row and like_row[0] is not None else 0
+
+            cursor.execute(
+                f"""
+                SELECT id, stream_key, user_id, user_name, avatar_url, message, created_at
+                FROM {c_table}
+                WHERE stream_key = %s
+                ORDER BY id DESC
+                LIMIT 60
+                """,
+                [stream_key],
+            )
+            rows = cursor.fetchall() or []
+
+        comments: List[Dict[str, Any]] = []
+        for row in reversed(rows):
+            created = row[6]
+            created_iso = (
+                created.isoformat()
+                if hasattr(created, "isoformat")
+                else str(created or datetime.now(timezone.utc).isoformat())
+            )
+            comments.append(
+                {
+                    "id": str(row[0]),
+                    "stream_key": str(row[1]),
+                    "user_id": str(row[2] or ""),
+                    "user_name": str(row[3] or "Reader"),
+                    "avatar_url": str(row[4] or ""),
+                    "message": str(row[5] or ""),
+                    "created_at": created_iso,
+                }
+            )
+
+        return JsonResponse(
+            {
+                "success": True,
+                "stream_key": stream_key,
+                "like_count": like_count,
+                "comments": comments,
+            }
+        )
+    except Exception as exc:
+        logger.exception("[LiveTV] interactions_state failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not load live interactions."}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def live_tv_post_comment(request):
+    """Save a live comment for a live stream and return the persisted comment record."""
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        return JsonResponse({"success": False, "error": "Invalid JSON body."}, status=400)
+
+    stream_key = _clean_stream_key(body.get("stream_key"))
+    if not stream_key:
+        return JsonResponse({"success": False, "error": "Invalid stream_key."}, status=400)
+
+    message = str(body.get("message") or "").strip()[:300]
+    if not message:
+        return JsonResponse({"success": False, "error": "Comment cannot be empty."}, status=400)
+
+    user_name = str(body.get("user_name") or "").strip()[:60] or "Viewer"
+    user_id = str(body.get("user_id") or "").strip()[:80]
+    avatar_url = str(body.get("avatar_url") or "").strip()[:500]
+    if avatar_url and not avatar_url.startswith("https://"):
+        avatar_url = ""
+
+    # Prefer authenticated user identity when Bearer token is present
+    auth_header = request.headers.get("Authorization") or ""
+    if auth_header.startswith("Bearer "):
+        ok, payload, _ = authenticate_jwt(request, require_admin=False)
+        if ok and payload:
+            jwt_uid = str(payload.get("sub") or payload.get("user_id") or "").strip()
+            if jwt_uid:
+                user_id = jwt_uid
+
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        _ensure_live_engagement_tables()
+        c_table = _comments_table()
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute(
+                    f"""
+                    INSERT INTO {c_table} (stream_key, user_id, user_name, avatar_url, message, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id, created_at
+                    """,
+                    [stream_key, user_id, user_name, avatar_url, message, now_iso],
+                )
+                ins = cursor.fetchone()
+                comment_id = str(ins[0])
+                created_iso = ins[1].isoformat() if hasattr(ins[1], "isoformat") else now_iso
+            else:
+                cursor.execute(
+                    f"""
+                    INSERT INTO {c_table} (stream_key, user_id, user_name, avatar_url, message, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    [stream_key, user_id, user_name, avatar_url, message, now_iso],
+                )
+                comment_id = str(cursor.lastrowid or int(time.time() * 1000))
+                created_iso = now_iso
+
+        return JsonResponse(
+            {
+                "success": True,
+                "comment": {
+                    "id": comment_id,
+                    "stream_key": stream_key,
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "avatar_url": avatar_url,
+                    "message": message,
+                    "created_at": created_iso,
+                },
+            }
+        )
+    except Exception as exc:
+        logger.exception("[LiveTV] post_comment failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not post live comment."}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def live_tv_send_like(request):
+    """Atomically increment like count for a live stream."""
+    try:
+        body = json.loads(request.body.decode("utf-8") or "{}")
+    except Exception:
+        return JsonResponse({"success": False, "error": "Invalid JSON body."}, status=400)
+
+    stream_key = _clean_stream_key(body.get("stream_key"))
+    if not stream_key:
+        return JsonResponse({"success": False, "error": "Invalid stream_key."}, status=400)
+
+    try:
+        delta = int(body.get("count") or 1)
+    except Exception:
+        delta = 1
+    delta = max(1, min(delta, 25))
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    try:
+        _ensure_live_engagement_tables()
+        l_table = _likes_table()
+        with connection.cursor() as cursor:
+            if connection.vendor == "postgresql":
+                cursor.execute(
+                    f"""
+                    INSERT INTO {l_table} (stream_key, like_count, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (stream_key) DO UPDATE
+                      SET like_count = {l_table}.like_count + EXCLUDED.like_count,
+                          updated_at = EXCLUDED.updated_at
+                    RETURNING like_count
+                    """,
+                    [stream_key, delta, now_iso],
+                )
+                like_count = int(cursor.fetchone()[0])
+            else:
+                cursor.execute(
+                    f"SELECT like_count FROM {l_table} WHERE stream_key = %s LIMIT 1",
+                    [stream_key],
+                )
+                row = cursor.fetchone()
+                new_val = (int(row[0]) if row else 0) + delta
+                cursor.execute(
+                    f"""
+                    INSERT INTO {l_table} (stream_key, like_count, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT(stream_key) DO UPDATE SET like_count = excluded.like_count, updated_at = excluded.updated_at
+                    """,
+                    [stream_key, new_val, now_iso],
+                )
+                like_count = new_val
+
+        return JsonResponse({"success": True, "stream_key": stream_key, "like_count": like_count})
+    except Exception as exc:
+        logger.exception("[LiveTV] send_like failed: %s", exc)
+        return JsonResponse({"success": False, "error": "Could not record live like."}, status=500)

@@ -17,7 +17,17 @@ from .daily_newspaper_views import (
 )
 
 from .clipping_views import create_clipping, list_clippings, upload_image, get_clipping_status
-from .live_tv_views import live_tv_studio_status, live_tv_whip_offer, live_tv_studio_end, live_tv_cohost_landing
+from .live_tv_views import (
+    live_tv_studio_status,
+    live_tv_whip_offer,
+    live_tv_studio_end,
+    live_tv_cohost_landing,
+    public_live_start,
+    public_live_stop,
+    live_tv_interactions_state,
+    live_tv_post_comment,
+    live_tv_send_like,
+)
 from .whatsapp_views import whatsapp_webhook_view
 from .whatsapp_phase2_views import (
     whatsapp_internal_daily_pdf,
@@ -128,6 +138,16 @@ urlpatterns = [
     path('v1/live-tv/studio/whip-offer/', live_tv_whip_offer),
     path('v1/live-tv/studio/end', live_tv_studio_end, name='live_tv_studio_end'),
     path('v1/live-tv/studio/end/', live_tv_studio_end),
+    path('v1/live-tv/public-live/start', public_live_start, name='public_live_start'),
+    path('v1/live-tv/public-live/start/', public_live_start),
+    path('v1/live-tv/public-live/stop', public_live_stop, name='public_live_stop'),
+    path('v1/live-tv/public-live/stop/', public_live_stop),
+    path('v1/live-tv/interactions', live_tv_interactions_state, name='live_tv_interactions_state'),
+    path('v1/live-tv/interactions/', live_tv_interactions_state),
+    path('v1/live-tv/interactions/comment', live_tv_post_comment, name='live_tv_post_comment'),
+    path('v1/live-tv/interactions/comment/', live_tv_post_comment),
+    path('v1/live-tv/interactions/like', live_tv_send_like, name='live_tv_send_like'),
+    path('v1/live-tv/interactions/like/', live_tv_send_like),
     path('live/cohost', live_tv_cohost_landing, name='live_tv_cohost_landing'),
     path('live/cohost/', live_tv_cohost_landing),
 
