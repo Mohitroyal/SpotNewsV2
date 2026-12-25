@@ -86,8 +86,22 @@ def ensure_whatsapp_tables() -> bool:
                         content TEXT NOT NULL DEFAULT '',
                         image_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
                         last_clipping_id TEXT,
+                        preferred_language TEXT NOT NULL DEFAULT '',
+                        language_prompt_pending BOOLEAN NOT NULL DEFAULT FALSE,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     );
+                    """
+                )
+                cursor.execute(
+                    """
+                    ALTER TABLE whatsapp_submission_drafts
+                    ADD COLUMN IF NOT EXISTS preferred_language TEXT NOT NULL DEFAULT '';
+                    """
+                )
+                cursor.execute(
+                    """
+                    ALTER TABLE whatsapp_submission_drafts
+                    ADD COLUMN IF NOT EXISTS language_prompt_pending BOOLEAN NOT NULL DEFAULT FALSE;
                     """
                 )
                 if not connection.in_atomic_block:
@@ -186,6 +200,8 @@ def _blank_draft(sender_phone: str) -> Dict[str, Any]:
         "content": "",
         "image_urls": [],
         "last_clipping_id": None,
+        "preferred_language": "",
+        "language_prompt_pending": False,
     }
 
 
@@ -200,7 +216,9 @@ def get_active_draft(sender_phone: str) -> Dict[str, Any]:
                 cursor.execute(
                     """
                     SELECT sender_phone, reporter_user_id, reporter_name, district, state,
-                           headline, content, image_urls, last_clipping_id
+                           headline, content, image_urls, last_clipping_id,
+                           COALESCE(preferred_language, ''),
+                           COALESCE(language_prompt_pending, FALSE)
                     FROM whatsapp_submission_drafts
                     WHERE sender_phone = %s
                     LIMIT 1;
@@ -220,6 +238,8 @@ def get_active_draft(sender_phone: str) -> Dict[str, Any]:
                         "content": row[6] or "",
                         "image_urls": [str(u) for u in imgs if u],
                         "last_clipping_id": row[8],
+                        "preferred_language": (row[9] or "").strip().lower(),
+                        "language_prompt_pending": bool(row[10]),
                     }
         except Exception as exc:
             logger.warning("Failed reading whatsapp_submission_drafts: %s", type(exc).__name__)
@@ -237,6 +257,9 @@ def save_active_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
         return draft
 
     clean_imgs: List[str] = [str(u).strip() for u in (draft.get("image_urls") or []) if str(u).strip()]
+    pref_lang = (draft.get("preferred_language") or "").strip().lower()
+    if pref_lang not in ("te", "hi", "en"):
+        pref_lang = ""
     normalized = {
         "sender_phone": phone,
         "reporter_user_id": draft.get("reporter_user_id"),
@@ -247,6 +270,8 @@ def save_active_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
         "content": (draft.get("content") or "").strip(),
         "image_urls": clean_imgs,
         "last_clipping_id": draft.get("last_clipping_id"),
+        "preferred_language": pref_lang,
+        "language_prompt_pending": bool(draft.get("language_prompt_pending", False)),
     }
 
     if ensure_whatsapp_tables():
@@ -256,9 +281,10 @@ def save_active_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
                     """
                     INSERT INTO whatsapp_submission_drafts (
                         sender_phone, reporter_user_id, reporter_name, district, state,
-                        headline, content, image_urls, last_clipping_id, updated_at
+                        headline, content, image_urls, last_clipping_id,
+                        preferred_language, language_prompt_pending, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, NOW())
                     ON CONFLICT (sender_phone) DO UPDATE SET
                         reporter_user_id = EXCLUDED.reporter_user_id,
                         reporter_name = EXCLUDED.reporter_name,
@@ -268,6 +294,8 @@ def save_active_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
                         content = EXCLUDED.content,
                         image_urls = EXCLUDED.image_urls,
                         last_clipping_id = EXCLUDED.last_clipping_id,
+                        preferred_language = EXCLUDED.preferred_language,
+                        language_prompt_pending = EXCLUDED.language_prompt_pending,
                         updated_at = NOW();
                     """,
                     [
@@ -280,6 +308,8 @@ def save_active_draft(draft: Dict[str, Any]) -> Dict[str, Any]:
                         normalized["content"],
                         json.dumps(normalized["image_urls"]),
                         normalized["last_clipping_id"],
+                        normalized["preferred_language"],
+                        normalized["language_prompt_pending"],
                     ],
                 )
                 if not connection.in_atomic_block:

@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _TELUGU_CHAR_RE = re.compile(r"[\u0C00-\u0C7F]")
+_HINDI_CHAR_RE = re.compile(r"[\u0900-\u097F]")
 _ALLOWED_IMAGE_MIMES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -56,6 +57,264 @@ _ALLOWED_IMAGE_MIMES = {
 _MAX_MEDIA_BYTES = 10 * 1024 * 1024
 _AUTHORIZED_ROLES = frozenset({"reporter", "admin", "superadmin", "service_role"})
 _VERIFIED_FALLBACK_PHONES = frozenset({"9346843889", "7668886666"})
+_SUPPORTED_CHAT_LANGUAGES = frozenset({"te", "hi", "en"})
+
+_WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
+    "en": {
+        "language_selected": (
+            "English selected! You can now chat in English.\n\n"
+            "1. Send news headline (or Photo + full news caption)\n"
+            "2. Send detailed news content\n"
+            "3. Send 1 or more news photos\n"
+            "4. Reply END to generate clipping\n\n"
+            "Other commands: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+        ),
+        "help": (
+            "Welcome {name}! RTI Express Reporter Bot:\n"
+            "1. Send news headline (or Photo + full news caption)\n"
+            "2. Send detailed news content\n"
+            "3. Send 1 or more news photos\n"
+            "4. Reply END to generate clipping\n"
+            "Other commands: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+        ),
+        "draft_cleared": "Active news draft cleared. Send a new headline or photo whenever you are ready.",
+        "draft_status": (
+            "Current draft ({name}):\n"
+            "- Headline: {headline_flag}\n"
+            "- Content words: {word_count}\n"
+            "- Photos attached: {image_count}\n"
+            "Reply END to generate clipping, or CANCEL to clear."
+        ),
+        "yes": "Yes",
+        "no": "Not set",
+        "headline_saved": (
+            "Headline saved ({word_count} words). "
+            "Please send news details and photos, then reply END."
+        ),
+        "headline_and_content_saved": (
+            "Headline and story saved ({word_count} words). "
+            "Send photos if any, or reply END to generate your clipping."
+        ),
+        "content_saved": (
+            "News content saved ({word_count} words total, "
+            "{image_count} photo(s) attached). Send photos or reply END."
+        ),
+        "photo_with_caption_saved": (
+            "Photo #{image_count} and caption saved ({word_count} words). "
+            "Send more photos/text or reply END to generate your clipping."
+        ),
+        "photo_saved": (
+            "Photo #{image_count} saved! Send more photos, add headline/details, "
+            "or reply END when finished."
+        ),
+        "missing_media_id": "Image could not be read (missing media ID). Please resend the photo.",
+        "image_error_generic": "Failed to process image.",
+        "draft_empty": "No news text found in your active draft yet. Send a headline and news details first, then END.",
+        "clipping_submit_failed": "Could not start clipping generation right now. Your draft was kept safely—please send END again.",
+        "clipping_queued": (
+            "News submitted ({image_count} photo(s)). "
+            "Your RTI Express clipping is being generated and will be sent here shortly."
+        ),
+        "clipping_failed": "Clipping generation failed for '{headline}': {err}",
+        "status_published": "Published live on RTI Express SpotNews!",
+        "status_pending": "Submitted for admin approval.",
+        "label_status": "Status",
+        "label_share_link": "Share link",
+        "label_hd_image": "Full HD Image",
+        "label_hd_pdf": "Full HD Uncompressed Clipping (PDF)",
+        "pdf_invalid_date": "Invalid date requested. Please send TODAY PDF, YESTERDAY PDF, or PDF DD-MM-YYYY.",
+        "pdf_not_published": "Sorry, the RTI Express e-paper PDF for {edition_date} has not been published yet.",
+        "pdf_lookup_failed": "Could not check daily e-paper editions right now. Please try again later.",
+        "unsupported_type": (
+            "Message type ({msg_type}) is not supported.\n"
+            "To submit news: send headline, news body, photos, then reply END.\n"
+            "To get e-paper PDF: reply TODAY PDF, YESTERDAY PDF, or PDF DD-MM-YYYY."
+        ),
+    },
+    "te": {
+        "language_selected": (
+            "తెలుగు భాష ఎంచుకోబడింది! ఇక నుండి మీరు తెలుగులో చాట్ చేయవచ్చు.\n\n"
+            "1. వార్త శీర్షిక పంపండి (లేదా ఫోటో + పూర్తి వార్త క్యాప్షన్)\n"
+            "2. పూర్తి వార్త వివరాలు పంపండి\n"
+            "3. 1 లేదా అంతకంటే ఎక్కువ ఫోటోలు పంపండి\n"
+            "4. క్లిప్పింగ్ తయారు చేయడానికి END అని పంపండి\n\n"
+            "ఇతర కమాండ్‌లు: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+        ),
+        "help": (
+            "స్వాగతం {name}! RTI Express రిపోర్టర్ బాట్:\n"
+            "1. వార్త శీర్షిక పంపండి (లేదా ఫోటో + పూర్తి వార్త క్యాప్షన్)\n"
+            "2. పూర్తి వార్త వివరాలు పంపండి\n"
+            "3. 1 లేదా అంతకంటే ఎక్కువ ఫోటోలు పంపండి\n"
+            "4. క్లిప్పింగ్ తయారు చేయడానికి END అని పంపండి\n"
+            "ఇతర కమాండ్‌లు: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+        ),
+        "draft_cleared": "ప్రస్తుత వార్త డ్రాఫ్ట్ క్లియర్ చేయబడింది. మీరు సిద్ధంగా ఉన్నప్పుడు కొత్త శీర్షిక లేదా ఫోటో పంపండి.",
+        "draft_status": (
+            "ప్రస్తుత డ్రాఫ్ట్ ({name}):\n"
+            "- శీర్షిక: {headline_flag}\n"
+            "- వార్త పదాలు: {word_count}\n"
+            "- ఫోటోలు: {image_count}\n"
+            "క్లిప్పింగ్ కోసం END అని పంపండి, లేదా క్లియర్ చేయడానికి CANCEL పంపండి."
+        ),
+        "yes": "ఉంది",
+        "no": "లేదు",
+        "headline_saved": "శీర్షిక సేవ్ చేయబడింది ({word_count} పదాలు). దయచేసి వార్త వివరాలు మరియు ఫోటోలు పంపి, ఆపై END అని పంపండి.",
+        "headline_and_content_saved": "శీర్షిక మరియు వార్త సేవ్ చేయబడ్డాయి ({word_count} పదాలు). ఫోటోలు ఉంటే పంపండి, లేదా క్లిప్పింగ్ కోసం END అని పంపండి.",
+        "content_saved": "వార్త వివరాలు సేవ్ చేయబడ్డాయి (మొత్తం {word_count} పదాలు, {image_count} ఫోటోలు). ఫోటోలు పంపండి లేదా END అని పంపండి.",
+        "photo_with_caption_saved": "ఫోటో #{image_count} మరియు వార్త సేవ్ చేయబడ్డాయి ({word_count} పదాలు). మరిన్ని ఫోటోలు పంపండి లేదా క్లిప్పింగ్ కోసం END అని పంపండి.",
+        "photo_saved": "ఫోటో #{image_count} సేవ్ చేయబడింది! మరిన్ని ఫోటోలు, శీర్షిక/వివరాలు పంపండి, లేదా పూర్తయిన తర్వాత END అని పంపండి.",
+        "missing_media_id": "ఫోటో చదవలేకపోయాము (media ID లేదు). దయచేసి ఫోటోను మళ్ళీ పంపండి.",
+        "image_error_generic": "ఫోటోను ప్రాసెస్ చేయలేకపోయాము.",
+        "draft_empty": "మీ డ్రాఫ్ట్‌లో ఇంకా వార్త టెక్స్ట్ లేదు. ముందుగా శీర్షిక మరియు వార్త వివరాలు పంపి, ఆపై END అని పంపండి.",
+        "clipping_submit_failed": "ప్రస్తుతం క్లిప్పింగ్ ప్రారంభించలేకపోయాము. మీ డ్రాఫ్ట్ భద్రంగా ఉంది—దయచేసి మళ్ళీ END అని పంపండి.",
+        "clipping_queued": "వార్త సమర్పించబడింది ({image_count} ఫోటోలు). మీ RTI Express క్లిప్పింగ్ తయారవుతోంది, కొద్దిసేపట్లో ఇక్కడే పంపబడుతుంది.",
+        "clipping_failed": "'{headline}' క్లిప్పింగ్ తయారీ విఫలమైంది: {err}",
+        "status_published": "RTI Express SpotNews లో లైవ్ ప్రచురించబడింది!",
+        "status_pending": "అడ్మిన్ ఆమోదం కోసం పంపబడింది.",
+        "label_status": "స్థితి",
+        "label_share_link": "షేర్ లింక్",
+        "label_hd_image": "ఫుల్ HD ఇమేజ్",
+        "label_hd_pdf": "ఫుల్ HD అన్‌కంప్రెస్డ్ క్లిప్పింగ్ (PDF)",
+        "pdf_invalid_date": "చెల్లని తేదీ. TODAY PDF, YESTERDAY PDF, లేదా PDF DD-MM-YYYY పంపండి.",
+        "pdf_not_published": "క్షమించండి, {edition_date} తేదీ RTI Express ఈ-పేపర్ PDF ఇంకా ప్రచురించబడలేదు.",
+        "pdf_lookup_failed": "ప్రస్తుతం డైలీ ఈ-పేపర్ ఎడిషన్‌ను తనిఖీ చేయలేకపోయాము. కాసేపటి తర్వాత మళ్ళీ ప్రయత్నించండి.",
+        "unsupported_type": (
+            "ఈ మెసేజ్ రకం ({msg_type}) సపోర్ట్ చేయబడదు.\n"
+            "వార్త పంపడానికి: శీర్షిక, వార్త, ఫోటోలు పంపి END అని పంపండి.\n"
+            "ఈ-పేపర్ PDF కోసం: TODAY PDF, YESTERDAY PDF, లేదా PDF DD-MM-YYYY పంపండి."
+        ),
+    },
+    "hi": {
+        "language_selected": (
+            "हिंदी भाषा चुन ली गई है! अब आप हिंदी में चैट कर सकते हैं।\n\n"
+            "1. समाचार की हेडलाइन भेजें (या फोटो + पूरा समाचार कैप्शन)\n"
+            "2. पूरा समाचार विवरण भेजें\n"
+            "3. 1 या अधिक समाचार फोटो भेजें\n"
+            "4. क्लिपिंग बनाने के लिए END भेजें\n\n"
+            "अन्य कमांड: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+        ),
+        "help": (
+            "स्वागत है {name}! RTI Express रिपोर्टर बॉट:\n"
+            "1. समाचार हेडलाइन भेजें (या फोटो + पूरा समाचार कैप्शन)\n"
+            "2. पूरा समाचार विवरण भेजें\n"
+            "3. 1 या अधिक फोटो भेजें\n"
+            "4. क्लिपिंग बनाने के लिए END भेजें\n"
+            "अन्य कमांड: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+        ),
+        "draft_cleared": "सक्रिय समाचार ड्राफ्ट साफ़ कर दिया गया है। जब आप तैयार हों तब नई हेडलाइन या फोटो भेजें।",
+        "draft_status": (
+            "वर्तमान ड्राफ्ट ({name}):\n"
+            "- हेडलाइन: {headline_flag}\n"
+            "- शब्द संख्या: {word_count}\n"
+            "- संलग्न फोटो: {image_count}\n"
+            "क्लिपिंग बनाने के लिए END भेजें, या साफ़ करने के लिए CANCEL भेजें।"
+        ),
+        "yes": "हाँ",
+        "no": "सेट नहीं",
+        "headline_saved": "हेडलाइन सेव हो गई ({word_count} शब्द)। कृपया समाचार विवरण और फोटो भेजें, फिर END भेजें।",
+        "headline_and_content_saved": "हेडलाइन और समाचार सेव हो गए ({word_count} शब्द)। फोटो भेजें या क्लिपिंग बनाने के लिए END भेजें।",
+        "content_saved": "समाचार विवरण सेव हो गया (कुल {word_count} शब्द, {image_count} फोटो)। और फोटो भेजें या END भेजें।",
+        "photo_with_caption_saved": "फोटो #{image_count} और कैप्शन सेव हो गया ({word_count} शब्द)। और फोटो/समाचार भेजें या क्लिपिंग के लिए END भेजें।",
+        "photo_saved": "फोटो #{image_count} सेव हो गया! और फोटो, हेडलाइन/विवरण भेजें, या पूरा होने पर END भेजें।",
+        "missing_media_id": "फोटो पढ़ा नहीं जा सका (media ID उपलब्ध नहीं)। कृपया फोटो दोबारा भेजें।",
+        "image_error_generic": "फोटो प्रोसेस नहीं हो सका।",
+        "draft_empty": "आपके ड्राफ्ट में अभी कोई समाचार टेक्स्ट नहीं है। पहले हेडलाइन और समाचार विवरण भेजें, फिर END भेजें।",
+        "clipping_submit_failed": "अभी क्लिपिंग बनाना शुरू नहीं हो सका। आपका ड्राफ्ट सुरक्षित है—कृपया दोबारा END भेजें।",
+        "clipping_queued": "समाचार सबमिट हो गया ({image_count} फोटो)। आपकी RTI Express क्लिपिंग तैयार हो रही है और जल्द ही यहीं भेजी जाएगी।",
+        "clipping_failed": "'{headline}' के लिए क्लिपिंग बनाना विफल रहा: {err}",
+        "status_published": "RTI Express SpotNews पर लाइव प्रकाशित हो गया!",
+        "status_pending": "एडमिन स्वीकृति के लिए भेजा गया।",
+        "label_status": "स्थिति",
+        "label_share_link": "शेयर लिंक",
+        "label_hd_image": "फुल HD इमेज",
+        "label_hd_pdf": "फुल HD अनकंप्रेस्ड क्लिपिंग (PDF)",
+        "pdf_invalid_date": "अमान्य तिथि। कृपया TODAY PDF, YESTERDAY PDF, या PDF DD-MM-YYYY भेजें।",
+        "pdf_not_published": "क्षमा करें, {edition_date} का RTI Express ई-पेपर PDF अभी प्रकाशित नहीं हुआ है।",
+        "pdf_lookup_failed": "अभी दैनिक ई-पेपर की जाँच नहीं हो सकी। कृपया कुछ समय बाद पुनः प्रयास करें।",
+        "unsupported_type": (
+            "यह संदेश प्रकार ({msg_type}) समर्थित नहीं है।\n"
+            "समाचार भेजने के लिए: हेडलाइन, विवरण और फोटो भेजकर END लिखें।\n"
+            "ई-पेपर PDF के लिए: TODAY PDF, YESTERDAY PDF, या PDF DD-MM-YYYY भेजें।"
+        ),
+    },
+}
+
+_INLINE_LANGUAGE_HINT = "\n\nLanguage: 1. తెలుగు | 2. हिंदी | 3. English (reply 1, 2, or 3)"
+
+
+def _resolve_chat_language(draft: Optional[Dict[str, Any]] = None) -> str:
+    pref = (draft.get("preferred_language") if isinstance(draft, dict) else "") or ""
+    pref = pref.strip().lower()
+    return pref if pref in _SUPPORTED_CHAT_LANGUAGES else "en"
+
+
+def _wa_msg(lang: str, key: str, **kwargs: Any) -> str:
+    bucket = _WA_LOCALE_TEXT.get(lang) or _WA_LOCALE_TEXT["en"]
+    template = bucket.get(key) or _WA_LOCALE_TEXT["en"].get(key, "")
+    return template.format(**kwargs) if kwargs else template
+
+
+def _build_language_prompt_payload(reporter_name: str = "") -> Tuple[str, Dict[str, Any]]:
+    greeting = f"Welcome {reporter_name}!" if reporter_name else "Welcome!"
+    body_text = (
+        f"{greeting}\n"
+        "Choose your language / భాషను ఎంచుకోండి / भाषा चुनें:\n\n"
+        "1. తెలుగు (Telugu)\n"
+        "2. हिंदी (Hindi)\n"
+        "3. English\n\n"
+        "Tap a button below or reply 1, 2, or 3."
+    )
+    payload = {
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": body_text},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": "lang_te", "title": "1. తెలుగు"}},
+                    {"type": "reply", "reply": {"id": "lang_hi", "title": "2. हिंदी"}},
+                    {"type": "reply", "reply": {"id": "lang_en", "title": "3. English"}},
+                ]
+            },
+        },
+    }
+    return body_text, payload
+
+
+def parse_language_selection(
+    raw_text: str,
+    interactive_id: str = "",
+    *,
+    allow_bare_number: bool = False,
+) -> Optional[str]:
+    """Resolves clicked button ID/title or numbered text reply into `te`/`hi`/`en`."""
+    clean_id = (interactive_id or "").strip().lower()
+    if clean_id in ("lang_te", "1_te", "te"):
+        return "te"
+    if clean_id in ("lang_hi", "2_hi", "hi"):
+        return "hi"
+    if clean_id in ("lang_en", "3_en", "en"):
+        return "en"
+
+    cleaned = re.sub(r"\s+", " ", (raw_text or "").strip()).lower()
+    if not cleaned:
+        return None
+
+    if allow_bare_number:
+        if cleaned in ("1", "1.", "1)", "1️⃣"):
+            return "te"
+        if cleaned in ("2", "2.", "2)", "2️⃣"):
+            return "hi"
+        if cleaned in ("3", "3.", "3)", "3️⃣"):
+            return "en"
+
+    if cleaned in ("1. తెలుగు", "1 తెలుగు", "telugu", "తెలుగు", "1. telugu"):
+        return "te"
+    if cleaned in ("2. हिंदी", "2 हिंदी", "hindi", "हिंदी", "हिन्दी", "2. hindi"):
+        return "hi"
+    if cleaned in ("3. english", "3 english", "english", "ఇంగ్లీష్", "इंग्लिश"):
+        return "en"
+    return None
 
 
 def normalize_phone_digits(raw_phone: str) -> Tuple[str, str]:
@@ -70,9 +329,14 @@ def normalize_phone_digits(raw_phone: str) -> Tuple[str, str]:
     return digits, last_10
 
 
-def detect_language(text: str) -> str:
+def detect_language(text: str, fallback_lang: str = "") -> str:
     if _TELUGU_CHAR_RE.search(text or ""):
         return "te"
+    if _HINDI_CHAR_RE.search(text or ""):
+        return "hi"
+    fb = (fallback_lang or "").strip().lower()
+    if fb in _SUPPORTED_CHAT_LANGUAGES:
+        return fb
     return (os.getenv("WHATSAPP_DEFAULT_LANGUAGE", "te") or "te").strip().lower()
 
 
@@ -198,7 +462,7 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
 def apply_text_to_draft(draft: Dict[str, Any], raw_text: str) -> Tuple[Dict[str, Any], str]:
     """
     Updates headline/content cleanly for both:
-      - Step-by-step messages (Headline -> Content -> Photos -> DONE)
+      - Step-by-step messages (Headline -> Content -> Photos -> END)
       - Combined multi-line news / photo captions (Line 1 headline + remaining lines content)
     Returns (updated_draft, updated_field_label).
     """
@@ -253,9 +517,15 @@ def _draft_summary_dict(draft: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def process_whatsapp_text(raw_phone: str, raw_text: str, message_id: str = "") -> Dict[str, Any]:
+def process_whatsapp_text(
+    raw_phone: str,
+    raw_text: str,
+    message_id: str = "",
+    interactive_id: str = "",
+) -> Dict[str, Any]:
     """
-    Processes a reporter text message (headline, news body, HELP, CANCEL, STATUS).
+    Processes a reporter text/interactive message (language selection, headline,
+    news body, HELP, CANCEL, STATUS, LANGUAGE).
     """
     full_phone, _ = normalize_phone_digits(raw_phone)
     reporter = identify_reporter_by_phone(full_phone)
@@ -271,6 +541,43 @@ def process_whatsapp_text(raw_phone: str, raw_text: str, message_id: str = "") -
 
     text = (raw_text or "").strip()
     upper = re.sub(r"\s+", " ", text).upper()
+    draft = _bind_reporter_to_draft(get_active_draft(full_phone), reporter)
+    pref_lang = (draft.get("preferred_language") or "").strip().lower()
+    lang = _resolve_chat_language(draft)
+    prompt_pending = bool(draft.get("language_prompt_pending"))
+
+    selected_lang = parse_language_selection(
+        text,
+        interactive_id=interactive_id,
+        allow_bare_number=(not pref_lang or prompt_pending),
+    )
+    if selected_lang:
+        draft["preferred_language"] = selected_lang
+        draft["language_prompt_pending"] = False
+        saved = save_active_draft(draft)
+        return {
+            "success": True,
+            "authorized": True,
+            "action": "LANGUAGE_SELECTED",
+            "language": selected_lang,
+            "recipient": full_phone,
+            "reply_text": _wa_msg(selected_lang, "language_selected"),
+            "draft": _draft_summary_dict(saved),
+        }
+
+    if upper in ("LANGUAGE", "LANG", "CHANGE LANGUAGE", "SELECT LANGUAGE", "భాష", "भाषा"):
+        draft["language_prompt_pending"] = True
+        saved = save_active_draft(draft)
+        prompt_text, prompt_payload = _build_language_prompt_payload(reporter.get("full_name") or "")
+        return {
+            "success": True,
+            "authorized": True,
+            "action": "LANGUAGE_PROMPT",
+            "recipient": full_phone,
+            "reply_text": prompt_text,
+            "reply_payload": prompt_payload,
+            "draft": _draft_summary_dict(saved),
+        }
 
     if upper in ("CANCEL", "RESET", "CLEAR"):
         clear_active_draft(full_phone)
@@ -279,71 +586,78 @@ def process_whatsapp_text(raw_phone: str, raw_text: str, message_id: str = "") -
             "authorized": True,
             "action": "DRAFT_CLEARED",
             "recipient": full_phone,
-            "reply_text": "Active news draft cleared. Send a new headline or photo whenever you are ready.",
+            "reply_text": _wa_msg(lang, "draft_cleared"),
             "draft": _draft_summary_dict(get_active_draft(full_phone)),
         }
 
-    draft = _bind_reporter_to_draft(get_active_draft(full_phone), reporter)
-
     if upper in ("STATUS", "DRAFT"):
         summary = _draft_summary_dict(draft)
+        headline_flag = _wa_msg(lang, "yes") if summary["has_headline"] else _wa_msg(lang, "no")
         return {
             "success": True,
             "authorized": True,
             "action": "DRAFT_STATUS",
             "recipient": full_phone,
-            "reply_text": (
-                f"Current draft ({reporter['full_name']}):\n"
-                f"- Headline: {'Yes' if summary['has_headline'] else 'Not set'}\n"
-                f"- Content words: {summary['content_word_count']}\n"
-                f"- Photos attached: {summary['image_count']}\n"
-                "Reply DONE to generate clipping, or CANCEL to clear."
+            "reply_text": _wa_msg(
+                lang,
+                "draft_status",
+                name=reporter["full_name"],
+                headline_flag=headline_flag,
+                word_count=summary["content_word_count"],
+                image_count=summary["image_count"],
             ),
             "draft": summary,
         }
 
     if upper in ("HELP", "MENU", "HI", "HELLO", "HEY", "START", "?"):
+        if not pref_lang:
+            draft["language_prompt_pending"] = True
+            saved = save_active_draft(draft)
+            prompt_text, prompt_payload = _build_language_prompt_payload(reporter.get("full_name") or "")
+            return {
+                "success": True,
+                "authorized": True,
+                "action": "LANGUAGE_PROMPT",
+                "recipient": full_phone,
+                "reply_text": prompt_text,
+                "reply_payload": prompt_payload,
+                "draft": _draft_summary_dict(saved),
+            }
         return {
             "success": True,
             "authorized": True,
             "action": "HELP",
             "recipient": full_phone,
-            "reply_text": (
-                f"Welcome {reporter['full_name']}! RTI Express Reporter Bot:\n"
-                "1. Send news headline (or Photo + full news caption)\n"
-                "2. Send detailed news content\n"
-                "3. Send 1 or more news photos\n"
-                "4. Reply DONE to generate clipping\n"
-                "Other commands: STATUS, CANCEL, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
-            ),
+            "reply_text": _wa_msg(lang, "help", name=reporter["full_name"]),
             "draft": _draft_summary_dict(draft),
         }
 
+    draft["language_prompt_pending"] = False
     draft, updated_field = apply_text_to_draft(draft, text)
     saved = save_active_draft(draft)
     summary = _draft_summary_dict(saved)
 
     if updated_field == "headline":
-        reply = (
-            f"Headline saved ({len(text.split())} words). "
-            "Please send news details and photos, then reply DONE."
-        )
+        reply = _wa_msg(lang, "headline_saved", word_count=len(text.split()))
     elif updated_field == "headline_and_content":
-        reply = (
-            f"Headline and story saved ({summary['content_word_count']} words). "
-            "Send photos if any, or reply DONE to generate your clipping."
-        )
+        reply = _wa_msg(lang, "headline_and_content_saved", word_count=summary["content_word_count"])
     else:
-        reply = (
-            f"News content saved ({summary['content_word_count']} words total, "
-            f"{summary['image_count']} photo(s) attached). Send photos or reply DONE."
+        reply = _wa_msg(
+            lang,
+            "content_saved",
+            word_count=summary["content_word_count"],
+            image_count=summary["image_count"],
         )
+
+    if not pref_lang:
+        reply = f"{reply}{_INLINE_LANGUAGE_HINT}"
 
     return {
         "success": True,
         "authorized": True,
         "action": "DRAFT_UPDATED",
         "updated_field": updated_field,
+        "language": pref_lang or lang,
         "message_id": message_id,
         "recipient": full_phone,
         "reply_text": reply,
@@ -444,6 +758,10 @@ def process_whatsapp_image(
             "draft": None,
         }
 
+    draft = _bind_reporter_to_draft(get_active_draft(full_phone), reporter)
+    pref_lang = (draft.get("preferred_language") or "").strip().lower()
+    lang = _resolve_chat_language(draft)
+
     stored_url, err_msg = download_meta_image_and_store(media_id, full_phone, hint_mime_type=mime_type)
     if not stored_url:
         return {
@@ -451,11 +769,10 @@ def process_whatsapp_image(
             "authorized": True,
             "action": "IMAGE_ERROR",
             "recipient": full_phone,
-            "reply_text": err_msg or "Failed to process image.",
-            "draft": _draft_summary_dict(get_active_draft(full_phone)),
+            "reply_text": err_msg or _wa_msg(lang, "image_error_generic"),
+            "draft": _draft_summary_dict(draft),
         }
 
-    draft = _bind_reporter_to_draft(get_active_draft(full_phone), reporter)
     imgs = list(draft.get("image_urls") or [])
     if stored_url not in imgs:
         imgs.append(stored_url)
@@ -469,15 +786,17 @@ def process_whatsapp_image(
     summary = _draft_summary_dict(saved)
 
     if caption_field != "none":
-        reply = (
-            f"Photo #{summary['image_count']} and caption saved ({summary['content_word_count']} words). "
-            "Send more photos/text or reply DONE to generate your clipping."
+        reply = _wa_msg(
+            lang,
+            "photo_with_caption_saved",
+            image_count=summary["image_count"],
+            word_count=summary["content_word_count"],
         )
     else:
-        reply = (
-            f"Photo #{summary['image_count']} saved! Send more photos, add headline/details, "
-            "or reply DONE when finished."
-        )
+        reply = _wa_msg(lang, "photo_saved", image_count=summary["image_count"])
+
+    if not pref_lang:
+        reply = f"{reply}{_INLINE_LANGUAGE_HINT}"
 
     return {
         "success": True,
@@ -485,6 +804,7 @@ def process_whatsapp_image(
         "action": "IMAGE_SAVED",
         "image_url": stored_url,
         "caption_saved": caption_field != "none",
+        "language": pref_lang or lang,
         "message_id": message_id,
         "recipient": full_phone,
         "reply_text": reply,
@@ -715,6 +1035,7 @@ def _deliver_whatsapp_clipping_media(
     png_url_str: str,
     pdf_url_str: str,
     caption: str,
+    lang: str = "en",
 ) -> None:
     """
     Delivers both:
@@ -732,7 +1053,8 @@ def _deliver_whatsapp_clipping_media(
         png_bytes, png_mime = _download_public_media_bytes(png_url_str)
         img_caption = caption
         if png_url_str.startswith("https://") or png_url_str.startswith("http://"):
-            hd_line = f"\nFull HD Image: {png_url_str}"
+            hd_label = _wa_msg(lang, "label_hd_image")
+            hd_line = f"\n{hd_label}: {png_url_str}"
             if len(img_caption) + len(hd_line) <= 1000:
                 img_caption = img_caption + hd_line
 
@@ -771,8 +1093,9 @@ def _deliver_whatsapp_clipping_media(
         if not pdf_bytes and png_bytes:
             pdf_bytes = _build_lossless_pdf_from_image_bytes(png_bytes)
 
+        pdf_label = _wa_msg(lang, "label_hd_pdf")
         pdf_doc_caption = (
-            f"Full HD Uncompressed Clipping (PDF) — {headline[:80]}"
+            f"{pdf_label} — {headline[:80]}"
             if sent
             else caption[:1000]
         )
@@ -801,12 +1124,18 @@ def _deliver_whatsapp_clipping_media(
                 logger.warning("Clipping %s HD PDF WhatsApp delivery failed.", clipping_id)
 
 
-def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, headline: str) -> None:
+def _watch_clipping_and_deliver_whatsapp(
+    clipping_id: str,
+    sender_phone: str,
+    headline: str,
+    preferred_lang: str = "en",
+) -> None:
     """
     Polls existing `clippings` status asynchronously until Playwright clipping
     generation completes, then delivers the generated clipping PNG back to the
     reporter on WhatsApp.
     """
+    lang = preferred_lang if preferred_lang in _SUPPORTED_CHAT_LANGUAGES else "en"
     deadline = time.monotonic() + float(os.getenv("WHATSAPP_CLIPPING_WAIT_SEC", "180.0"))
     public_base = (
         os.getenv("WHATSAPP_PUBLIC_BASE_URL")
@@ -842,7 +1171,12 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                     {
                         "type": "text",
                         "text": {
-                            "body": f"Clipping generation failed for '{headline[:60]}': {err_text or 'Please try again.'}"
+                            "body": _wa_msg(
+                                lang,
+                                "clipping_failed",
+                                headline=headline[:60],
+                                err=err_text or "Please try again.",
+                            )
                         },
                     },
                 )
@@ -853,14 +1187,16 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
 
             if png_url_str or pdf_url_str:
                 approval_line = (
-                    "Published live on RTI Express SpotNews!"
+                    _wa_msg(lang, "status_published")
                     if (is_posted or status_val == "approved")
-                    else "Submitted for admin approval."
+                    else _wa_msg(lang, "status_pending")
                 )
+                status_label = _wa_msg(lang, "label_status")
+                share_label = _wa_msg(lang, "label_share_link")
                 caption = (
                     f"{headline[:120]}\n\n"
-                    f"Status: {approval_line}\n"
-                    f"Share link: {public_base}/n/{clipping_id}"
+                    f"{status_label}: {approval_line}\n"
+                    f"{share_label}: {public_base}/n/{clipping_id}"
                 )
                 _deliver_whatsapp_clipping_media(
                     sender_phone=sender_phone,
@@ -869,6 +1205,7 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                     png_url_str=png_url_str,
                     pdf_url_str=pdf_url_str,
                     caption=caption,
+                    lang=lang,
                 )
                 return
         except Exception as exc:
@@ -898,6 +1235,7 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
         }
 
     draft = get_active_draft(full_phone)
+    lang = _resolve_chat_language(draft)
     headline = (draft.get("headline") or "").strip()
     content = (draft.get("content") or "").strip()
     image_urls = list(draft.get("image_urls") or [])
@@ -908,7 +1246,7 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
             "authorized": True,
             "action": "DRAFT_EMPTY",
             "recipient": full_phone,
-            "reply_text": "No news text found in your active draft yet. Send a headline and news details first, then DONE.",
+            "reply_text": _wa_msg(lang, "draft_empty"),
         }
 
     if not headline and content:
@@ -919,7 +1257,7 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
     user_id = reporter.get("user_id")
     clipping_id = str(uuid.uuid4())
     template_id = (os.getenv("WHATSAPP_DEFAULT_TEMPLATE_ID", "rti_express") or "rti_express").strip()
-    language = detect_language(f"{headline}\n{article_content}")
+    language = detect_language(f"{headline}\n{article_content}", fallback_lang=lang)
     req_district = (reporter.get("district") or "").strip() or "All"
     req_state = (reporter.get("state") or "").strip() or "Andhra Pradesh"
 
@@ -1003,7 +1341,7 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
             "authorized": True,
             "action": "CLIPPING_SUBMIT_FAILED",
             "recipient": full_phone,
-            "reply_text": "Could not start clipping generation right now. Your draft was kept safely—please send DONE again.",
+            "reply_text": _wa_msg(lang, "clipping_submit_failed"),
         }
 
     clear_active_draft(full_phone, last_clipping_id=clipping_id)
@@ -1011,7 +1349,7 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
     if os.getenv("WHATSAPP_DISABLE_CLIPPING_WATCHER", "").strip().lower() not in ("1", "true", "yes"):
         threading.Thread(
             target=_watch_clipping_and_deliver_whatsapp,
-            args=(clipping_id, full_phone, headline),
+            args=(clipping_id, full_phone, headline, lang),
             name=f"wa-clip-watch-{clipping_id[:8]}",
             daemon=True,
         ).start()
@@ -1023,12 +1361,13 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
         "clipping_id": clipping_id,
         "template_id": template_id,
         "image_count": len(image_urls),
+        "language": lang,
         "recipient": full_phone,
-        "reply_text": (
-            f"News submitted ({len(image_urls)} photo(s)). "
-            "Your RTI Express clipping is being generated and will be sent here shortly."
-        ),
+        "reply_text": _wa_msg(lang, "clipping_queued", image_count=len(image_urls)),
     }
+
+
+submit_whatsapp_end = submit_whatsapp_done
 
 
 def lookup_stored_daily_edition(edition_date_iso: Optional[str] = None) -> Dict[str, Any]:
@@ -1397,11 +1736,22 @@ def trigger_scheduled_daily_edition_async(
     }
 
 
-_DONE_CMD_RE = re.compile(r"^DONE[.!]?$", re.IGNORECASE)
+_END_CMD_RE = re.compile(r"^(?:END|DONE)[.!]?$", re.IGNORECASE)
 _TODAY_PDF_RE = re.compile(r"^(?:TODAY\s*(?:PDF|NEWSPAPER|EPAPER)|PDF\s*TODAY)$", re.IGNORECASE)
 _YESTERDAY_PDF_RE = re.compile(r"^(?:YESTERDAY\s*(?:PDF|NEWSPAPER|EPAPER)|PDF\s*YESTERDAY)$", re.IGNORECASE)
 _SPECIFIC_PDF_ISO_RE = re.compile(r"^PDF\s+(\d{4})[-/](\d{1,2})[-/](\d{1,2})$", re.IGNORECASE)
 _SPECIFIC_PDF_DMY_RE = re.compile(r"^PDF\s+(\d{1,2})[-/](\d{1,2})[-/](\d{4})$", re.IGNORECASE)
+
+
+def _send_result_reply(recipient: str, res: Dict[str, Any], default_text: str) -> Tuple[bool, Optional[int]]:
+    """Sends interactive reply payload when present, falling back to plain text."""
+    reply_payload = res.get("reply_payload")
+    reply_text = res.get("reply_text") or default_text
+    if isinstance(reply_payload, dict):
+        sent, status_code = send_whatsapp_message(recipient, reply_payload)
+        if sent:
+            return sent, status_code
+    return send_whatsapp_message(recipient, {"type": "text", "text": {"body": reply_text}})
 
 
 def parse_pdf_request_date(raw_text: str) -> Tuple[bool, Optional[str], Optional[str]]:
@@ -1463,11 +1813,14 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
     media_id = str(event_payload.get("media_id") or "").strip()
     mime_type = str(event_payload.get("mime_type") or "").strip().lower() or None
 
+    draft = get_active_draft(full_phone)
+    lang = _resolve_chat_language(draft)
+
     if msg_type == "image":
         if not media_id:
             reply_payload = {
                 "type": "text",
-                "text": {"body": "Image could not be read (missing media ID). Please resend the photo."},
+                "text": {"body": _wa_msg(lang, "missing_media_id")},
             }
             sent, status_code = send_whatsapp_message(full_phone, reply_payload)
             return {"success": False, "action": "MISSING_MEDIA_ID", "reply_sent": sent, "status_code": status_code}
@@ -1479,23 +1832,17 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
             caption=raw_text or None,
             message_id=message_id,
         )
-        reply_text = res.get("reply_text") or "Processed image."
-        sent, status_code = send_whatsapp_message(
-            res.get("recipient") or full_phone,
-            {"type": "text", "text": {"body": reply_text}},
-        )
+        sent, status_code = _send_result_reply(res.get("recipient") or full_phone, res, "Processed image.")
         return {**res, "reply_sent": sent, "reply_status_code": status_code}
 
-    if msg_type == "text":
-        if not raw_text:
+    if msg_type in ("text", "interactive"):
+        interactive_id = media_id if msg_type == "interactive" else ""
+        if not raw_text and not interactive_id:
             return {"success": False, "action": "EMPTY_TEXT"}
 
-        if _DONE_CMD_RE.match(re.sub(r"\s+", " ", raw_text)):
+        if msg_type == "text" and _END_CMD_RE.match(re.sub(r"\s+", " ", raw_text)):
             res = submit_whatsapp_done(full_phone, message_id=message_id)
-            sent, status_code = send_whatsapp_message(
-                res.get("recipient") or full_phone,
-                {"type": "text", "text": {"body": res.get("reply_text") or "Submitted."}},
-            )
+            sent, status_code = _send_result_reply(res.get("recipient") or full_phone, res, "Submitted.")
             return {**res, "reply_sent": sent, "reply_status_code": status_code}
 
         is_pdf_cmd, target_date_iso, date_err = parse_pdf_request_date(raw_text)
@@ -1503,7 +1850,7 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
             if date_err or not target_date_iso:
                 sent, status_code = send_whatsapp_message(
                     full_phone,
-                    {"type": "text", "text": {"body": date_err or "Invalid date requested."}},
+                    {"type": "text", "text": {"body": _wa_msg(lang, "pdf_invalid_date")}},
                 )
                 return {
                     "success": False,
@@ -1528,24 +1875,34 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
                 )
                 return {**pdf_res, "action": "PDF_SENT", "recipient": full_phone, "reply_sent": sent, "reply_status_code": status_code}
 
+            unavailable_text = (
+                _wa_msg(lang, "pdf_lookup_failed")
+                if pdf_res.get("error") == "lookup_failed"
+                else _wa_msg(lang, "pdf_not_published", edition_date=target_date_iso)
+            )
             sent, status_code = send_whatsapp_message(
                 full_phone,
-                {"type": "text", "text": {"body": pdf_res.get("reply_text") or "Edition not published yet."}},
+                {"type": "text", "text": {"body": unavailable_text}},
             )
-            return {**pdf_res, "action": "PDF_UNAVAILABLE", "recipient": full_phone, "reply_sent": sent, "reply_status_code": status_code}
+            return {
+                **pdf_res,
+                "action": "PDF_UNAVAILABLE",
+                "reply_text": unavailable_text,
+                "recipient": full_phone,
+                "reply_sent": sent,
+                "reply_status_code": status_code,
+            }
 
-        res = process_whatsapp_text(full_phone, raw_text, message_id=message_id)
-        sent, status_code = send_whatsapp_message(
-            res.get("recipient") or full_phone,
-            {"type": "text", "text": {"body": res.get("reply_text") or "Saved."}},
+        res = process_whatsapp_text(
+            full_phone,
+            raw_text,
+            message_id=message_id,
+            interactive_id=interactive_id,
         )
+        sent, status_code = _send_result_reply(res.get("recipient") or full_phone, res, "Saved.")
         return {**res, "reply_sent": sent, "reply_status_code": status_code}
 
-    unsupported_reply = (
-        f"Message type ({msg_type or 'unknown'}) is not supported.\n"
-        "To submit news: send headline, news body, photos, then reply DONE.\n"
-        "To get e-paper PDF: reply TODAY PDF, YESTERDAY PDF, or PDF DD-MM-YYYY."
-    )
+    unsupported_reply = _wa_msg(lang, "unsupported_type", msg_type=msg_type or "unknown")
     sent, status_code = send_whatsapp_message(
         full_phone,
         {"type": "text", "text": {"body": unsupported_reply}},

@@ -208,6 +208,17 @@ def _normalize_message_event(msg: Dict[str, Any], contacts_map: Dict[str, str]) 
         media_id = str(raw_media_id).strip() if raw_media_id else None
         mime_type = str(raw_mime).strip().lower() if raw_mime else None
         text_body = str(raw_caption) if raw_caption is not None else None
+    elif msg_type == "interactive":
+        inter_obj = msg.get("interactive") if isinstance(msg.get("interactive"), dict) else {}
+        inter_type = str(inter_obj.get("type") or "").strip().lower()
+        if inter_type == "button_reply" and isinstance(inter_obj.get("button_reply"), dict):
+            btn = inter_obj["button_reply"]
+            media_id = str(btn.get("id") or "").strip() or None
+            text_body = str(btn.get("title") or btn.get("id") or "").strip() or None
+        elif inter_type == "list_reply" and isinstance(inter_obj.get("list_reply"), dict):
+            lst = inter_obj["list_reply"]
+            media_id = str(lst.get("id") or "").strip() or None
+            text_body = str(lst.get("title") or lst.get("id") or "").strip() or None
     else:
         # Unsupported or other media types (audio, video, sticker, document, location, etc.)
         type_payload = msg.get(msg_type)

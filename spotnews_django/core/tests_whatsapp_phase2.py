@@ -434,7 +434,7 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertEqual(sent_payload["type"], "document")
         self.assertEqual(sent_payload["document"]["filename"], "RTI-Express-2026-12-18-v1.pdf")
 
-    def test_direct_mode_handles_text_done_image_and_unsupported_without_n8n(self):
+    def test_direct_mode_handles_text_end_image_and_unsupported_without_n8n(self):
         events = [
             {
                 "event_type": "message",
@@ -448,7 +448,7 @@ class WhatsAppPhase2Tests(SimpleTestCase):
                 "message_id": "wamid.D2",
                 "sender": "919876543210",
                 "message_type": "text",
-                "text": "DONE",
+                "text": "END",
             },
             {
                 "event_type": "message",
@@ -472,5 +472,120 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         mock_n8n.assert_not_called()
         mock_done.assert_called_once()
         self.assertEqual(mock_send.call_count, 3)
-        self.assertIn("not supported", mock_send.call_args_list[2][0][1]["text"]["body"])
+        self.assertIn("END", mock_send.call_args_list[2][0][1]["text"]["body"])
+        self.assertNotIn("DONE", mock_send.call_args_list[2][0][1]["text"]["body"])
         self.assertEqual(mock_status.call_count, 3)
+
+    def test_language_prompt_numbered_selection_and_localized_end_flow(self):
+        with (
+            patch("core.services.whatsapp_phase2_service.identify_reporter_by_phone", return_value=_sample_reporter()),
+            patch("core.services.whatsapp_phase2_service.send_whatsapp_message", return_value=(True, 200)) as mock_send,
+        ):
+            hi_res = handle_normalized_whatsapp_event(
+                {
+                    "event_type": "message",
+                    "message_id": "wamid.L1",
+                    "sender": "919876543210",
+                    "message_type": "text",
+                    "text": "HI",
+                }
+            )
+            self.assertEqual(hi_res["action"], "LANGUAGE_PROMPT")
+            prompt_payload = mock_send.call_args_list[0][0][1]
+            self.assertEqual(prompt_payload["type"], "interactive")
+            buttons = prompt_payload["interactive"]["action"]["buttons"]
+            self.assertEqual([b["reply"]["title"] for b in buttons], ["1. తెలుగు", "2. हिंदी", "3. English"])
+
+            # Reporter clicks/replies "1" -> Telugu selected and chats only in Telugu with END command
+            sel_te = handle_normalized_whatsapp_event(
+                {
+                    "event_type": "message",
+                    "message_id": "wamid.L2",
+                    "sender": "919876543210",
+                    "message_type": "text",
+                    "text": "1",
+                }
+            )
+            self.assertEqual(sel_te["action"], "LANGUAGE_SELECTED")
+            self.assertEqual(sel_te["language"], "te")
+            self.assertIn("తెలుగు భాష", sel_te["reply_text"])
+            self.assertIn("END", sel_te["reply_text"])
+            self.assertNotIn("DONE", sel_te["reply_text"])
+
+            hl_te = process_whatsapp_text("919876543210", "వరంగల్‌లో వర్షం")
+            self.assertIn("శీర్షిక సేవ్ చేయబడింది", hl_te["reply_text"])
+            self.assertIn("END", hl_te["reply_text"])
+            self.assertNotIn("DONE", hl_te["reply_text"])
+
+            # Reporter switches to Hindi using interactive button tap
+            lang_cmd = handle_normalized_whatsapp_event(
+                {
+                    "event_type": "message",
+                    "message_id": "wamid.L3",
+                    "sender": "919876543210",
+                    "message_type": "text",
+                    "text": "LANGUAGE",
+                }
+            )
+            self.assertEqual(lang_cmd["action"], "LANGUAGE_PROMPT")
+
+            sel_hi = handle_normalized_whatsapp_event(
+                {
+                    "event_type": "message",
+                    "message_id": "wamid.L4",
+                    "sender": "919876543210",
+                    "message_type": "interactive",
+                    "media_id": "lang_hi",
+                    "text": "2. हिंदी",
+                }
+            )
+            self.assertEqual(sel_hi["action"], "LANGUAGE_SELECTED")
+            self.assertEqual(sel_hi["language"], "hi")
+            self.assertIn("हिंदी भाषा", sel_hi["reply_text"])
+            self.assertIn("END", sel_hi["reply_text"])
+            self.assertNotIn("DONE", sel_hi["reply_text"])
+
+            status_hi = process_whatsapp_text("919876543210", "STATUS")
+            self.assertIn("वर्तमान ड्राफ्ट", status_hi["reply_text"])
+            self.assertIn("END", status_hi["reply_text"])
+
+            # Switch to English by replying "LANGUAGE" then "3"
+            process_whatsapp_text("919876543210", "LANGUAGE")
+            sel_en = process_whatsapp_text("919876543210", "3")
+            self.assertEqual(sel_en["language"], "en")
+            self.assertIn("English selected!", sel_en["reply_text"])
+            self.assertIn("END", sel_en["reply_text"])
+
+    def test_webhook_parser_normalizes_interactive_button_reply(self):
+        from core.services.whatsapp_webhook_service import parse_meta_webhook_payload
+
+        msgs, _ = parse_meta_webhook_payload(
+            {
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "from": "919876543210",
+                                            "id": "wamid.BTN1",
+                                            "timestamp": "1766032200",
+                                            "type": "interactive",
+                                            "interactive": {
+                                                "type": "button_reply",
+                                                "button_reply": {"id": "lang_te", "title": "1. తెలుగు"},
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        )
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["message_type"], "interactive")
+        self.assertEqual(msgs[0]["media_id"], "lang_te")
+        self.assertEqual(msgs[0]["text"], "1. తెలుగు")
