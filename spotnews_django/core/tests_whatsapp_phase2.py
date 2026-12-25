@@ -236,7 +236,7 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertTrue(res["skipped"])
         self.assertEqual(res["reason"], "no_approved_articles")
 
-    def test_clipping_watcher_sends_image_preview_and_hd_pdf_document(self):
+    def test_clipping_watcher_sends_image_preview_hd_png_and_pdf_documents(self):
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = (
             "approved",
@@ -263,14 +263,28 @@ class WhatsAppPhase2Tests(SimpleTestCase):
                         "తెలుగు వార్తా శీర్షిక",
                     )
 
-        self.assertEqual(mock_send.call_count, 2)
+        self.assertEqual(mock_send.call_count, 3)
         first_payload = mock_send.call_args_list[0][0][1]
         second_payload = mock_send.call_args_list[1][0][1]
+        third_payload = mock_send.call_args_list[2][0][1]
         self.assertEqual(first_payload["type"], "image")
         self.assertIn("/n/c4979ca2-2d5c-4f24-bd0f-00939adc55f9", first_payload["image"]["caption"])
         self.assertEqual(second_payload["type"], "document")
-        self.assertEqual(second_payload["document"]["filename"], "RTI-Express-c4979ca2.pdf")
-        self.assertIn("clip123.pdf", second_payload["document"]["link"])
+        self.assertEqual(second_payload["document"]["filename"], "RTI-Express-c4979ca2-HD.png")
+        self.assertIn("clip123.png", second_payload["document"]["link"])
+        self.assertEqual(third_payload["type"], "document")
+        self.assertEqual(third_payload["document"]["filename"], "RTI-Express-c4979ca2.pdf")
+        self.assertIn("clip123.pdf", third_payload["document"]["link"])
+
+    def test_render_service_uses_retina_scale_for_compact_540px_clipping(self):
+        from core.services.render_service import _resolve_device_scale_factor, _scale_render_box
+
+        compact_html = "<style>.newspaper-container { width: 540px !important; }</style>"
+        wide_html = "<style>.newspaper-container { width: 1060px !important; }</style>"
+        self.assertEqual(_resolve_device_scale_factor(compact_html), 2.0)
+        self.assertEqual(_resolve_device_scale_factor(wide_html), 1.5)
+        scaled = _scale_render_box({"x": 10, "y": 20, "width": 540, "height": 480}, 2.0)
+        self.assertEqual(scaled, {"x": 20, "y": 40, "width": 1080, "height": 960})
 
     def test_daily_scheduler_async_endpoint_queues_202_for_free_cron(self):
         with patch(

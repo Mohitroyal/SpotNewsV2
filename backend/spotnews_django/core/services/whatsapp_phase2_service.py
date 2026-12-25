@@ -584,6 +584,7 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                     f"Status: {approval_line}\n"
                     f"Share link: {public_base}/n/{clipping_id}"
                 )
+                safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", headline or "").strip("-")[:40] or clipping_id[:8]
                 if png_url_str:
                     sent, _ = send_whatsapp_message(
                         sender_phone,
@@ -595,13 +596,37 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                     if not sent:
                         logger.warning("Clipping %s completed but WhatsApp image delivery failed.", clipping_id)
 
+                    send_hd_png_doc = (os.getenv("WHATSAPP_SEND_CLIPPING_HD_IMAGE_DOC", "true") or "true").strip().lower() not in (
+                        "0",
+                        "false",
+                        "no",
+                    )
+                    if send_hd_png_doc:
+                        hd_png_caption = (
+                            f"Full HD Image (uncompressed PNG) — {headline[:80]}"
+                            if sent
+                            else caption[:1000]
+                        )
+                        hd_sent, _ = send_whatsapp_message(
+                            sender_phone,
+                            {
+                                "type": "document",
+                                "document": {
+                                    "link": png_url_str,
+                                    "filename": f"RTI-Express-{safe_slug}-HD.png",
+                                    "caption": hd_png_caption,
+                                },
+                            },
+                        )
+                        if not hd_sent:
+                            logger.warning("Clipping %s Full HD PNG document delivery failed.", clipping_id)
+
                 send_pdf_doc = (os.getenv("WHATSAPP_SEND_CLIPPING_PDF_DOC", "true") or "true").strip().lower() not in (
                     "0",
                     "false",
                     "no",
                 )
                 if pdf_url_str and send_pdf_doc:
-                    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", headline or "").strip("-")[:40] or clipping_id[:8]
                     pdf_doc_caption = (
                         f"HD uncompressed clipping (PDF) — {headline[:80]}"
                         if png_url_str

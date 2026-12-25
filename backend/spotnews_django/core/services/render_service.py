@@ -297,6 +297,31 @@ def _get_cached_local_fonts_css(lang_code: str) -> str:
     return css
 
 
+def _resolve_device_scale_factor(html_content: str) -> float:
+    """
+    Use 2.0x Retina DPI for compact 540px clipping templates (matching the app's
+    1080px Full HD composer) and 1.5x for full-width 1060px layouts to keep
+    output crisp while staying within Render's 512 MB RAM budget.
+    """
+    compact_width = "540px" in (html_content or "")
+    env_key = "CLIPPING_DEVICE_SCALE_FACTOR" if compact_width else "CLIPPING_FULL_DEVICE_SCALE_FACTOR"
+    default_val = "2.0" if compact_width else "1.5"
+    try:
+        val = float((os.getenv(env_key, default_val) or default_val).strip())
+        return max(1.0, min(3.0, val))
+    except Exception:
+        return 2.0 if compact_width else 1.5
+
+
+def _scale_render_box(box: Optional[Dict[str, Any]], scale: float) -> Optional[Dict[str, Any]]:
+    if not isinstance(box, dict) or scale == 1.0:
+        return box
+    return {
+        k: (int(round(float(v) * scale)) if k in ("x", "y", "width", "height") and v is not None else v)
+        for k, v in box.items()
+    }
+
+
 class RenderService:
 
     def __init__(self):
@@ -3954,9 +3979,10 @@ class RenderService:
                     browser = await self._get_warm_browser(force_restart=(attempt > 0))
                     self._active_pages += 1
                     self._total_renders += 1
+                    dsf = _resolve_device_scale_factor(html_content)
                     context = await browser.new_context(
                         viewport={"width": 1060, "height": 1400},
-                        device_scale_factor=1.0,
+                        device_scale_factor=dsf,
                     )
                     page = await context.new_page()
 
@@ -4137,10 +4163,10 @@ class RenderService:
                         "height": int(layout_info.get("height", 1600) + 50),
                     })
 
-                    final_h_px = None
+                    cropped_h_px = 0
                     if png_path:
                         await page.locator('.newspaper-container').first.screenshot(path=png_path, type="png")
-                        final_h_px = self._auto_crop_png(png_path) or layout_info.get('height', 1600)
+                        cropped_h_px = self._auto_crop_png(png_path) or 0
 
                     if overlay_png_path:
                         try:
@@ -4163,7 +4189,7 @@ class RenderService:
                             print(f"[WARN] Failed to capture overlay png: {oe}")
 
                     if pdf_path:
-                        pdf_h = (final_h_px / 2.0) if final_h_px else layout_info.get('height', 1600)
+                        pdf_h = (cropped_h_px / dsf) if cropped_h_px else layout_info.get('height', 1600)
                         await page.pdf(
                             path=pdf_path,
                             width=f"{layout_info.get('width', 1060)/96.0}in",
@@ -4172,7 +4198,10 @@ class RenderService:
                             margin={"top": "0px", "right": "0px", "bottom": "0px", "left": "0px"},
                         )
 
-                    return layout_info.get("heroBox"), layout_info.get("overlayBox")
+                    return (
+                        _scale_render_box(layout_info.get("heroBox"), dsf),
+                        _scale_render_box(layout_info.get("overlayBox"), dsf),
+                    )
                 except Exception:
                     if attempt == max_attempts - 1:
                         raise
