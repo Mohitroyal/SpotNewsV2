@@ -236,7 +236,7 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertTrue(res["skipped"])
         self.assertEqual(res["reason"], "no_approved_articles")
 
-    def test_clipping_watcher_sends_image_preview_hd_png_and_pdf_documents(self):
+    def test_clipping_watcher_sends_image_preview_and_hd_pdf_document(self):
         mock_cursor = MagicMock()
         mock_cursor.fetchone.return_value = (
             "approved",
@@ -251,30 +251,101 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         mock_conn = MagicMock()
         mock_conn.cursor.return_value = mock_cm
 
-        with patch("core.services.whatsapp_phase2_service.connection", mock_conn):
-            with patch("core.services.whatsapp_phase2_service.time.sleep", return_value=None):
-                with patch(
-                    "core.services.whatsapp_phase2_service.send_whatsapp_message",
-                    return_value=(True, 200),
-                ) as mock_send:
-                    _watch_clipping_and_deliver_whatsapp(
-                        "c4979ca2-2d5c-4f24-bd0f-00939adc55f9",
-                        "919876543210",
-                        "తెలుగు వార్తా శీర్షిక",
-                    )
+        from io import BytesIO
+        from PIL import Image
 
-        self.assertEqual(mock_send.call_count, 3)
+        img_buf = BytesIO()
+        Image.new("RGBA", (1080, 2000), (255, 255, 255, 255)).save(img_buf, format="PNG")
+        sample_png = img_buf.getvalue()
+
+        with (
+            patch("core.services.whatsapp_phase2_service.connection", mock_conn),
+            patch("core.services.whatsapp_phase2_service.time.sleep", return_value=None),
+            patch(
+                "core.services.whatsapp_phase2_service._download_public_media_bytes",
+                side_effect=[(sample_png, "image/png"), (None, "")],
+            ),
+            patch(
+                "core.services.whatsapp_phase2_service.upload_whatsapp_media",
+                side_effect=["media_img_hd_1", "media_pdf_hd_2"],
+            ) as mock_upload,
+            patch(
+                "core.services.whatsapp_phase2_service.send_whatsapp_message",
+                return_value=(True, 200),
+            ) as mock_send,
+        ):
+            _watch_clipping_and_deliver_whatsapp(
+                "c4979ca2-2d5c-4f24-bd0f-00939adc55f9",
+                "919876543210",
+                "తెలుగు వార్తా శీర్షిక",
+            )
+
+        self.assertEqual(mock_upload.call_count, 2)
+        self.assertEqual(mock_upload.call_args_list[0][0][2], "image/jpeg")
+        self.assertEqual(mock_upload.call_args_list[1][0][2], "application/pdf")
+        self.assertTrue(mock_upload.call_args_list[1][0][0].startswith(b"%PDF"))
+
+        self.assertEqual(mock_send.call_count, 2)
         first_payload = mock_send.call_args_list[0][0][1]
         second_payload = mock_send.call_args_list[1][0][1]
-        third_payload = mock_send.call_args_list[2][0][1]
         self.assertEqual(first_payload["type"], "image")
+        self.assertEqual(first_payload["image"]["id"], "media_img_hd_1")
         self.assertIn("/n/c4979ca2-2d5c-4f24-bd0f-00939adc55f9", first_payload["image"]["caption"])
+        self.assertIn("clip123.png", first_payload["image"]["caption"])
         self.assertEqual(second_payload["type"], "document")
-        self.assertEqual(second_payload["document"]["filename"], "RTI-Express-c4979ca2-HD.png")
-        self.assertIn("clip123.png", second_payload["document"]["link"])
-        self.assertEqual(third_payload["type"], "document")
-        self.assertEqual(third_payload["document"]["filename"], "RTI-Express-c4979ca2.pdf")
-        self.assertIn("clip123.pdf", third_payload["document"]["link"])
+        self.assertEqual(second_payload["document"]["id"], "media_pdf_hd_2")
+        self.assertEqual(second_payload["document"]["filename"], "RTI-Express-c4979ca2-HD.pdf")
+
+    def test_clipping_watcher_falls_back_to_links_if_media_upload_unavailable(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = (
+            "approved",
+            "https://example.supabase.co/storage/v1/object/public/newscraft/clippings/clip123.png",
+            "https://example.supabase.co/storage/v1/object/public/newscraft/clippings/clip123.pdf",
+            True,
+            None,
+        )
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with (
+            patch("core.services.whatsapp_phase2_service.connection", mock_conn),
+            patch("core.services.whatsapp_phase2_service.time.sleep", return_value=None),
+            patch(
+                "core.services.whatsapp_phase2_service._download_public_media_bytes",
+                return_value=(None, ""),
+            ),
+            patch(
+                "core.services.whatsapp_phase2_service.send_whatsapp_message",
+                return_value=(True, 200),
+            ) as mock_send,
+        ):
+            _watch_clipping_and_deliver_whatsapp(
+                "c4979ca2-2d5c-4f24-bd0f-00939adc55f9",
+                "919876543210",
+                "తెలుగు వార్తా శీర్షిక",
+            )
+
+        self.assertEqual(mock_send.call_count, 2)
+        self.assertIn("clip123.png", mock_send.call_args_list[0][0][1]["image"]["link"])
+        self.assertIn("clip123.pdf", mock_send.call_args_list[1][0][1]["document"]["link"])
+
+    def test_prepare_whatsapp_sharp_image_bytes_optimizes_rgba_to_crisp_rgb_jpeg(self):
+        from io import BytesIO
+        from PIL import Image
+        from core.services.whatsapp_phase2_service import _prepare_whatsapp_sharp_image_bytes
+
+        buf = BytesIO()
+        Image.new("RGBA", (1080, 2000), (20, 60, 140, 255)).save(buf, format="PNG")
+        out_bytes, out_name, out_mime = _prepare_whatsapp_sharp_image_bytes(buf.getvalue())
+        self.assertEqual(out_mime, "image/jpeg")
+        self.assertTrue(out_name.endswith(".jpg"))
+        with Image.open(BytesIO(out_bytes)) as res_img:
+            self.assertEqual(res_img.mode, "RGB")
+            self.assertLessEqual(max(res_img.size), 1600)
 
     def test_render_service_uses_retina_scale_for_compact_540px_clipping(self):
         from core.services.render_service import _resolve_device_scale_factor, _scale_render_box

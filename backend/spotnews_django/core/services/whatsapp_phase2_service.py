@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -491,6 +492,186 @@ def process_whatsapp_image(
     }
 
 
+def _extract_meta_error_summary(resp: httpx.Response) -> str:
+    """Extracts safe Meta Graph API error code/message without logging secrets."""
+    try:
+        data = resp.json()
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict):
+            code = err.get("code")
+            subcode = err.get("error_subcode")
+            msg = str(err.get("message") or "")[:160]
+            return f"code={code} subcode={subcode} msg={msg}"
+    except Exception:
+        pass
+    return (resp.text or "")[:160]
+
+
+def upload_whatsapp_media(
+    media_bytes: bytes,
+    filename: str,
+    mime_type: str,
+) -> Optional[str]:
+    """
+    Uploads media directly to Meta Graph API (`/{phone_number_id}/media`) and
+    returns `media_id`. Sending via `media_id` avoids external crawler timeouts
+    and enforces exact MIME type delivery without Meta link-fetch failures.
+    """
+    token = os.getenv("META_WHATSAPP_ACCESS_TOKEN", "").strip()
+    phone_number_id = os.getenv("META_WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    if not token or not phone_number_id or not media_bytes:
+        return None
+
+    clean_mime = (mime_type or "application/octet-stream").split(";")[0].strip().lower()
+    size_limit = 5 * 1024 * 1024 if clean_mime.startswith("image/") else 100 * 1024 * 1024
+    if len(media_bytes) > size_limit:
+        logger.warning(
+            "Meta media upload skipped (%s bytes exceeds %s limit for %s).",
+            len(media_bytes),
+            size_limit,
+            clean_mime,
+        )
+        return None
+
+    version = (os.getenv("META_GRAPH_API_VERSION", "v25.0") or "v25.0").strip()
+    try:
+        resp = httpx.post(
+            f"https://graph.facebook.com/{version}/{phone_number_id}/media",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"messaging_product": "whatsapp", "type": clean_mime},
+            files={"file": (filename, media_bytes, clean_mime)},
+            timeout=30.0,
+        )
+        if 200 <= resp.status_code < 300:
+            media_id = str((resp.json() or {}).get("id") or "").strip()
+            return media_id or None
+        logger.warning(
+            "Meta media upload failed status=%s detail=%s",
+            resp.status_code,
+            _extract_meta_error_summary(resp),
+        )
+        return None
+    except httpx.RequestError as exc:
+        logger.warning("Meta media upload network error: %s", type(exc).__name__)
+        return None
+
+
+def _download_public_media_bytes(
+    url: str,
+    max_bytes: int = 25 * 1024 * 1024,
+) -> Tuple[Optional[bytes], str]:
+    """Downloads clipping image/PDF bytes from a public URL or decodes a data URI."""
+    clean_url = (url or "").strip()
+    if not clean_url:
+        return None, ""
+    if clean_url.startswith("data:") and ";base64," in clean_url:
+        try:
+            import base64
+
+            header, b64_data = clean_url.split(";base64,", 1)
+            mime = header[5:].split(";")[0].strip().lower()
+            raw = base64.b64decode(b64_data)
+            return (raw if len(raw) <= max_bytes else None), mime
+        except Exception:
+            return None, ""
+
+    if not (clean_url.startswith("https://") or clean_url.startswith("http://")):
+        return None, ""
+
+    try:
+        resp = httpx.get(clean_url, follow_redirects=True, timeout=25.0)
+        if resp.status_code == 200 and resp.content and len(resp.content) <= max_bytes:
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            return resp.content, ctype
+        logger.warning("Clipping media fetch failed status=%s url_prefix=%s", resp.status_code, clean_url[:48])
+    except httpx.RequestError as exc:
+        logger.warning("Clipping media fetch network error: %s", type(exc).__name__)
+    return None, ""
+
+
+def _prepare_whatsapp_sharp_image_bytes(
+    raw_bytes: bytes,
+    fallback_mime: str = "image/png",
+) -> Tuple[bytes, str, str]:
+    """
+    Pre-optimizes PNG clipping bytes for WhatsApp `type: "image"` delivery so
+    WhatsApp's server does not crush large RGBA PNGs into blurry 4:2:0 JPEGs.
+    - Composites alpha onto crisp white RGB.
+    - Uses high-precision LANCZOS scaling up to WHATSAPP_IMAGE_MAX_SIDE (1600px).
+    - Encodes 4:4:4 chroma (subsampling=0) JPEG under 5 MB so small Telugu glyphs stay crisp.
+    """
+    if not raw_bytes:
+        return raw_bytes, "clipping.png", fallback_mime
+    try:
+        from PIL import Image
+
+        max_side_raw = (os.getenv("WHATSAPP_IMAGE_MAX_SIDE", "1600") or "1600").strip()
+        try:
+            max_side = max(1080, min(4096, int(max_side_raw)))
+        except Exception:
+            max_side = 1600
+
+        with Image.open(BytesIO(raw_bytes)) as src_img:
+            if src_img.mode in ("RGBA", "LA") or (src_img.mode == "P" and "transparency" in src_img.info):
+                rgba = src_img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb_img = bg
+            elif src_img.mode != "RGB":
+                rgb_img = src_img.convert("RGB")
+            else:
+                rgb_img = src_img.copy()
+
+            w, h = rgb_img.size
+            longest = max(w, h)
+            if longest > max_side:
+                ratio = max_side / float(longest)
+                new_size = (max(1, int(round(w * ratio))), max(1, int(round(h * ratio))))
+                rgb_img = rgb_img.resize(new_size, Image.Resampling.LANCZOS)
+
+            for quality in (94, 88, 80):
+                buf = BytesIO()
+                rgb_img.save(
+                    buf,
+                    format="JPEG",
+                    quality=quality,
+                    subsampling=0,
+                    optimize=True,
+                )
+                encoded = buf.getvalue()
+                if len(encoded) <= 4_800_000 or quality == 80:
+                    return encoded, "clipping-hd.jpg", "image/jpeg"
+    except Exception as exc:
+        logger.warning("WhatsApp image pre-optimization skipped: %s", type(exc).__name__)
+    return raw_bytes, "clipping.png", fallback_mime
+
+
+def _build_lossless_pdf_from_image_bytes(raw_bytes: bytes) -> Optional[bytes]:
+    """Converts a full-resolution clipping PNG into a lossless single-page PDF."""
+    if not raw_bytes:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(BytesIO(raw_bytes)) as src_img:
+            if src_img.mode in ("RGBA", "LA") or (src_img.mode == "P" and "transparency" in src_img.info):
+                rgba = src_img.convert("RGBA")
+                rgb_img = Image.new("RGB", rgba.size, (255, 255, 255))
+                rgb_img.paste(rgba, mask=rgba.split()[3])
+            elif src_img.mode != "RGB":
+                rgb_img = src_img.convert("RGB")
+            else:
+                rgb_img = src_img.copy()
+
+            pdf_buf = BytesIO()
+            rgb_img.save(pdf_buf, format="PDF", resolution=300.0)
+            out = pdf_buf.getvalue()
+            return out if out.startswith(b"%PDF") else None
+    except Exception as exc:
+        logger.warning("Fallback lossless PDF creation failed: %s", type(exc).__name__)
+        return None
+
+
 def send_whatsapp_message(to_phone: str, body_payload: Dict[str, Any]) -> Tuple[bool, Optional[int]]:
     """
     Sends an outbound WhatsApp Cloud API message using META_WHATSAPP_ACCESS_TOKEN
@@ -516,11 +697,108 @@ def send_whatsapp_message(to_phone: str, body_payload: Dict[str, Any]) -> Tuple[
         )
         if 200 <= resp.status_code < 300:
             return True, resp.status_code
-        logger.warning("Outbound WhatsApp API error status=%s", resp.status_code)
+        logger.warning(
+            "Outbound WhatsApp API error status=%s detail=%s",
+            resp.status_code,
+            _extract_meta_error_summary(resp),
+        )
         return False, resp.status_code
     except httpx.RequestError as exc:
         logger.warning("Outbound WhatsApp network error: %s", type(exc).__name__)
         return False, None
+
+
+def _deliver_whatsapp_clipping_media(
+    sender_phone: str,
+    clipping_id: str,
+    headline: str,
+    png_url_str: str,
+    pdf_url_str: str,
+    caption: str,
+) -> None:
+    """
+    Delivers both:
+    1. A pre-sharpened 4:4:4 JPEG inline preview (`type: image`) via direct Meta Media upload
+       (falling back to link), plus the Full HD PNG download link in caption.
+    2. An uncompressed lossless PDF (`type: document`, `application/pdf`) via direct Meta Media upload
+       so WhatsApp delivers zero-compression text/photo clarity (Meta Cloud API rejects `image/png`
+       inside `type: document` with Error 131053).
+    """
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", headline or "").strip("-")[:40] or clipping_id[:8]
+    png_bytes: Optional[bytes] = None
+    sent = False
+
+    if png_url_str:
+        png_bytes, png_mime = _download_public_media_bytes(png_url_str)
+        img_caption = caption
+        if png_url_str.startswith("https://") or png_url_str.startswith("http://"):
+            hd_line = f"\nFull HD Image: {png_url_str}"
+            if len(img_caption) + len(hd_line) <= 1000:
+                img_caption = img_caption + hd_line
+
+        img_payload: Dict[str, Any] = {"caption": img_caption[:1000]}
+        img_media_id: Optional[str] = None
+        if png_bytes:
+            opt_bytes, opt_name, opt_mime = _prepare_whatsapp_sharp_image_bytes(
+                png_bytes,
+                fallback_mime=png_mime or "image/png",
+            )
+            img_media_id = upload_whatsapp_media(opt_bytes, opt_name, opt_mime)
+
+        if img_media_id:
+            img_payload["id"] = img_media_id
+        else:
+            img_payload["link"] = png_url_str
+
+        sent, _ = send_whatsapp_message(
+            sender_phone,
+            {"type": "image", "image": img_payload},
+        )
+        if not sent:
+            logger.warning("Clipping %s completed but WhatsApp image delivery failed.", clipping_id)
+
+    send_pdf_doc = (os.getenv("WHATSAPP_SEND_CLIPPING_PDF_DOC", "true") or "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    if send_pdf_doc and (pdf_url_str or png_bytes):
+        pdf_bytes: Optional[bytes] = None
+        if pdf_url_str:
+            fetched_pdf, _ = _download_public_media_bytes(pdf_url_str)
+            if fetched_pdf and fetched_pdf.startswith(b"%PDF"):
+                pdf_bytes = fetched_pdf
+        if not pdf_bytes and png_bytes:
+            pdf_bytes = _build_lossless_pdf_from_image_bytes(png_bytes)
+
+        pdf_doc_caption = (
+            f"Full HD Uncompressed Clipping (PDF) — {headline[:80]}"
+            if sent
+            else caption[:1000]
+        )
+        doc_payload: Dict[str, Any] = {
+            "filename": f"RTI-Express-{safe_slug}-HD.pdf",
+            "caption": pdf_doc_caption,
+        }
+        pdf_media_id = (
+            upload_whatsapp_media(pdf_bytes, f"RTI-Express-{safe_slug}-HD.pdf", "application/pdf")
+            if pdf_bytes
+            else None
+        )
+        if pdf_media_id:
+            doc_payload["id"] = pdf_media_id
+        elif pdf_url_str:
+            doc_payload["link"] = pdf_url_str
+        else:
+            doc_payload = {}
+
+        if doc_payload:
+            pdf_sent, _ = send_whatsapp_message(
+                sender_phone,
+                {"type": "document", "document": doc_payload},
+            )
+            if not pdf_sent:
+                logger.warning("Clipping %s HD PDF WhatsApp delivery failed.", clipping_id)
 
 
 def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, headline: str) -> None:
@@ -584,67 +862,14 @@ def _watch_clipping_and_deliver_whatsapp(clipping_id: str, sender_phone: str, he
                     f"Status: {approval_line}\n"
                     f"Share link: {public_base}/n/{clipping_id}"
                 )
-                safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", headline or "").strip("-")[:40] or clipping_id[:8]
-                if png_url_str:
-                    sent, _ = send_whatsapp_message(
-                        sender_phone,
-                        {
-                            "type": "image",
-                            "image": {"link": png_url_str, "caption": caption[:1000]},
-                        },
-                    )
-                    if not sent:
-                        logger.warning("Clipping %s completed but WhatsApp image delivery failed.", clipping_id)
-
-                    send_hd_png_doc = (os.getenv("WHATSAPP_SEND_CLIPPING_HD_IMAGE_DOC", "true") or "true").strip().lower() not in (
-                        "0",
-                        "false",
-                        "no",
-                    )
-                    if send_hd_png_doc:
-                        hd_png_caption = (
-                            f"Full HD Image (uncompressed PNG) — {headline[:80]}"
-                            if sent
-                            else caption[:1000]
-                        )
-                        hd_sent, _ = send_whatsapp_message(
-                            sender_phone,
-                            {
-                                "type": "document",
-                                "document": {
-                                    "link": png_url_str,
-                                    "filename": f"RTI-Express-{safe_slug}-HD.png",
-                                    "caption": hd_png_caption,
-                                },
-                            },
-                        )
-                        if not hd_sent:
-                            logger.warning("Clipping %s Full HD PNG document delivery failed.", clipping_id)
-
-                send_pdf_doc = (os.getenv("WHATSAPP_SEND_CLIPPING_PDF_DOC", "true") or "true").strip().lower() not in (
-                    "0",
-                    "false",
-                    "no",
+                _deliver_whatsapp_clipping_media(
+                    sender_phone=sender_phone,
+                    clipping_id=clipping_id,
+                    headline=headline,
+                    png_url_str=png_url_str,
+                    pdf_url_str=pdf_url_str,
+                    caption=caption,
                 )
-                if pdf_url_str and send_pdf_doc:
-                    pdf_doc_caption = (
-                        f"HD uncompressed clipping (PDF) — {headline[:80]}"
-                        if png_url_str
-                        else caption[:1000]
-                    )
-                    pdf_sent, _ = send_whatsapp_message(
-                        sender_phone,
-                        {
-                            "type": "document",
-                            "document": {
-                                "link": pdf_url_str,
-                                "filename": f"RTI-Express-{safe_slug}.pdf",
-                                "caption": pdf_doc_caption,
-                            },
-                        },
-                    )
-                    if not pdf_sent:
-                        logger.warning("Clipping %s HD PDF WhatsApp delivery failed.", clipping_id)
                 return
         except Exception as exc:
             logger.warning("WhatsApp clipping watcher poll error (%s): %s", clipping_id, type(exc).__name__)
