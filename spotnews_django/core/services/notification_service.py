@@ -2,7 +2,8 @@ import os
 import time
 import logging
 import threading
-from typing import Optional, List, Dict, Any
+from datetime import datetime, timedelta, timezone
+from typing import Optional, List, Dict, Any, Tuple
 import firebase_admin
 from firebase_admin import credentials, messaging
 from firebase_admin.exceptions import FirebaseError
@@ -584,6 +585,253 @@ def process_notification_events(batch_size: int = 10) -> Dict[str, Any]:
     return {"processed": processed_count, "failed": failed_count, "total": len(events)}
 
 
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _build_telugu_morning_greeting(full_name: str) -> Tuple[str, str]:
+    """Builds a polite personalized Telugu morning notification for a reporter or admin."""
+    clean_name = " ".join(str(full_name or "").split()).strip() or "రిపోర్టర్"
+    honorific = (
+        clean_name
+        if (clean_name.endswith("గారు") or clean_name.lower().endswith("garu"))
+        else f"{clean_name} గారు"
+    )
+    title = f"శుభోదయం {honorific}!"
+    body = (
+        f"హాయ్ {honorific}, ఎలా ఉన్నారు? ఈరోజు పనికి సమయం అయింది! "
+        "దయచేసి SpotNews లో ఈరోజు వార్తలు పంపండి."
+    )
+    return title, body
+
+
+def _dispatch_morning_greeting_batch(
+    target_date_iso: Optional[str] = None,
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """
+    Sends an individual personalized Telugu morning push notification to every
+    reporter, admin, and superadmin with active FCM device tokens.
+    Deduplicates via `public.morning_greeting_logs` so each user receives at most
+    one morning greeting per IST calendar day (unless `force=True`).
+    """
+    get_firebase_app()
+
+    now_ist = datetime.now(tz=_IST)
+    date_iso = (target_date_iso or "").strip() or now_ist.strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(date_iso, "%Y-%m-%d")
+    except ValueError:
+        return {"success": False, "error": "Invalid date format. Expected YYYY-MM-DD.", "date": date_iso}
+
+    recipients: List[Tuple[str, str, str, List[str]]] = []
+    conn = None
+    try:
+        conn = get_pg_conn()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS public.morning_greeting_logs (
+                    greeting_date DATE NOT NULL,
+                    user_id TEXT NOT NULL,
+                    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (greeting_date, user_id)
+                );
+                """
+            )
+            cur.execute(
+                """
+                SELECT p.id::text,
+                       COALESCE(NULLIF(TRIM(p.full_name), ''), NULLIF(TRIM(ra.name), ''), 'రిపోర్టర్') AS display_name,
+                       COALESCE(p.email, ''),
+                       ARRAY_AGG(DISTINCT dt.token) FILTER (WHERE dt.token IS NOT NULL AND LENGTH(dt.token) > 10) AS tokens
+                FROM public.profiles p
+                INNER JOIN public.device_tokens dt ON dt.user_id = p.id
+                LEFT JOIN LATERAL (
+                    SELECT status, name
+                    FROM public.reporter_applications r
+                    WHERE r.user_id = p.id
+                    ORDER BY r.created_at DESC
+                    LIMIT 1
+                ) ra ON TRUE
+                WHERE LOWER(COALESCE(p.role, '')) IN ('reporter', 'admin', 'superadmin')
+                   OR LOWER(COALESCE(ra.status, '')) = 'approved'
+                GROUP BY p.id, p.full_name, ra.name, p.email;
+                """
+            )
+            for row in cur.fetchall():
+                uid = str(row[0] or "").strip()
+                name = str(row[1] or "").strip()
+                email = str(row[2] or "").strip()
+                toks = [str(t).strip() for t in (row[3] or []) if t]
+                if uid and toks:
+                    recipients.append((uid, name, email, toks))
+        conn.commit()
+    except Exception as exc:
+        logger.error("[MorningGreeting] Failed fetching reporters/admins: %s", exc)
+        return {"success": False, "error": str(exc), "date": date_iso}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    sent_users = 0
+    sent_tokens = 0
+    skipped_already_sent = 0
+    failed_tokens = 0
+
+    for uid, name, email, tokens in recipients:
+        claimed = force
+        if not force:
+            claim_conn = None
+            try:
+                claim_conn = get_pg_conn()
+                with claim_conn.cursor() as cur_claim:
+                    cur_claim.execute(
+                        """
+                        INSERT INTO public.morning_greeting_logs (greeting_date, user_id)
+                        VALUES (%s, %s)
+                        ON CONFLICT (greeting_date, user_id) DO NOTHING
+                        RETURNING user_id;
+                        """,
+                        [date_iso, uid],
+                    )
+                    claimed = cur_claim.fetchone() is not None
+                claim_conn.commit()
+            except Exception as claim_err:
+                logger.warning("[MorningGreeting] Claim error for user %s: %s", uid, claim_err)
+                claimed = False
+            finally:
+                if claim_conn:
+                    try:
+                        claim_conn.close()
+                    except Exception:
+                        pass
+
+        if not claimed:
+            skipped_already_sent += 1
+            continue
+
+        title, body = _build_telugu_morning_greeting(name)
+        user_sent = 0
+        for tok in tokens:
+            res = send_token_notification(
+                token=tok,
+                title=title,
+                body=body,
+                url="/generate",
+                channel_id="reporter",
+                extra_data={"type": "morning_greeting", "url": "/generate", "date": date_iso},
+            )
+            if res.get("success"):
+                user_sent += 1
+                sent_tokens += 1
+            else:
+                failed_tokens += 1
+
+        if user_sent > 0:
+            sent_users += 1
+            notif_conn = None
+            try:
+                notif_conn = get_pg_conn()
+                with notif_conn.cursor() as cur_n:
+                    cur_n.execute(
+                        """
+                        INSERT INTO public.notifications (
+                            user_id, title, message, is_read, notification_type, user_email
+                        ) VALUES (%s, %s, %s, false, 'morning_greeting', %s);
+                        """,
+                        [uid, title, body, email],
+                    )
+                notif_conn.commit()
+            except Exception:
+                pass
+            finally:
+                if notif_conn:
+                    try:
+                        notif_conn.close()
+                    except Exception:
+                        pass
+        elif not force:
+            # Release claim if all token sends failed so a retry can deliver later
+            del_conn = None
+            try:
+                del_conn = get_pg_conn()
+                with del_conn.cursor() as cur_del:
+                    cur_del.execute(
+                        "DELETE FROM public.morning_greeting_logs WHERE greeting_date = %s AND user_id = %s;",
+                        [date_iso, uid],
+                    )
+                del_conn.commit()
+            except Exception:
+                pass
+            finally:
+                if del_conn:
+                    try:
+                        del_conn.close()
+                    except Exception:
+                        pass
+
+    return {
+        "success": True,
+        "date": date_iso,
+        "eligible_users": len(recipients),
+        "sent_users": sent_users,
+        "sent_tokens": sent_tokens,
+        "skipped_already_sent": skipped_already_sent,
+        "failed_tokens": failed_tokens,
+    }
+
+
+def send_morning_reporter_greetings(
+    target_date_iso: Optional[str] = None,
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    return _dispatch_morning_greeting_batch(target_date_iso, force=force)
+
+
+def trigger_morning_reporter_greetings_async(
+    target_date_iso: Optional[str] = None,
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    now_ist = datetime.now(tz=_IST)
+    date_iso = (target_date_iso or "").strip() or now_ist.strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(date_iso, "%Y-%m-%d")
+    except ValueError:
+        return {"success": False, "queued": False, "date": date_iso, "error": "Invalid date format. Expected YYYY-MM-DD."}
+
+    threading.Thread(
+        target=_dispatch_morning_greeting_batch,
+        kwargs={"target_date_iso": date_iso, "force": force},
+        name=f"morning-greet-{date_iso}",
+        daemon=True,
+    ).start()
+    return {
+        "success": True,
+        "queued": True,
+        "date": date_iso,
+        "message": f"Morning Telugu greeting notifications queued for reporters & admins ({date_iso}).",
+    }
+
+
+def _maybe_run_in_worker_morning_greeting() -> None:
+    """Best-effort morning check inside the background worker during 07:00-10:59 IST."""
+    if (os.getenv("ENABLE_AUTO_MORNING_GREETING", "true") or "true").strip().lower() not in ("1", "true", "yes"):
+        return
+    try:
+        target_hour = int((os.getenv("MORNING_GREETING_IST_HOUR", "7") or "7").strip())
+    except Exception:
+        target_hour = 7
+    now_ist = datetime.now(tz=_IST)
+    if target_hour <= now_ist.hour < 11:
+        _dispatch_morning_greeting_batch(now_ist.strftime("%Y-%m-%d"), force=False)
+
+
 _worker_thread = None
 _worker_lock = threading.Lock()
 
@@ -596,11 +844,19 @@ def start_notification_worker_if_needed():
     with _worker_lock:
         if _worker_thread is None or not _worker_thread.is_alive():
             def _loop():
+                last_morning_check = 0.0
                 while True:
                     try:
                         process_notification_events(batch_size=10)
                     except Exception as loop_err:
                         logger.warning("[NotificationWorkerLoop] Exception: %s", loop_err)
+                    now_mono = time.monotonic()
+                    if now_mono - last_morning_check >= 300.0:
+                        last_morning_check = now_mono
+                        try:
+                            _maybe_run_in_worker_morning_greeting()
+                        except Exception as mg_err:
+                            logger.warning("[MorningGreetingWorker] Exception: %s", mg_err)
                     time.sleep(15)
 
             _worker_thread = threading.Thread(target=_loop, daemon=True, name="NotificationOutboxWorker")

@@ -322,6 +322,63 @@ def device_tokens_stats_view(request):
     except Exception as e:
         return JsonResponse({"error": str(e)}, status=500)
 
+
+@csrf_exempt
+def morning_greeting_run_view(request):
+    """
+    Triggers personalized Telugu morning push notifications individually for every
+    reporter, admin, and superadmin (`X-N8N-Webhook-Secret`, `X-Cron-Secret`,
+    or `?secret=` matching `MORNING_GREETING_SECRET` or `N8N_SHARED_SECRET`).
+    """
+    if request.method not in ("GET", "POST"):
+        return JsonResponse({"success": False, "error": "Method not allowed. Use GET or POST."}, status=405)
+
+    import hmac
+    import os
+
+    expected = (
+        os.getenv("MORNING_GREETING_SECRET")
+        or os.getenv("N8N_SHARED_SECRET")
+        or ""
+    ).strip()
+    if not expected:
+        return JsonResponse({"success": False, "error": "Morning greeting secret not configured"}, status=500)
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    bearer_secret = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    supplied = (
+        request.headers.get("X-N8N-Webhook-Secret")
+        or request.headers.get("X-Cron-Secret")
+        or bearer_secret
+        or request.GET.get("secret")
+        or ""
+    ).strip()
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        return JsonResponse({"success": False, "error": "Forbidden"}, status=403)
+
+    body_data = {}
+    if request.method == "POST" and request.body:
+        try:
+            body_data = json.loads(request.body.decode("utf-8")) or {}
+        except Exception:
+            body_data = {}
+
+    target_date = (body_data.get("date") or request.GET.get("date") or "").strip() or None
+    force = str(body_data.get("force") or request.GET.get("force") or "").strip().lower() in ("1", "true", "yes")
+    run_async = str(body_data.get("async") or request.GET.get("async") or "1").strip().lower() in ("1", "true", "yes")
+
+    from core.services.notification_service import (
+        send_morning_reporter_greetings,
+        trigger_morning_reporter_greetings_async,
+    )
+
+    if run_async:
+        result = trigger_morning_reporter_greetings_async(target_date, force=force)
+        return JsonResponse(result, status=202 if result.get("success") else 400)
+
+    result = send_morning_reporter_greetings(target_date, force=force)
+    return JsonResponse(result, status=200 if result.get("success") else 500)
+
 from django.http import HttpResponse
 
 @csrf_exempt
