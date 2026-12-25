@@ -368,6 +368,141 @@ def _build_unauthorized_reporter_message(reason: str) -> str:
     )
 
 
+_EMAIL_EXTRACT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _extract_email_address(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if not text or len(text) > 160:
+        return ""
+    stripped = re.sub(r"^(?:email|mail|e-mail|id)\s*[:\-]?\s*", "", text, flags=re.IGNORECASE).strip()
+    if " " in stripped:
+        return ""
+    m = _EMAIL_EXTRACT_RE.fullmatch(stripped)
+    return m.group(0).strip().lower() if m else ""
+
+
+def _build_email_prompt_message() -> str:
+    app_url = _get_spotnews_app_url()
+    return (
+        "Welcome to RTI Express Reporter Bot!\n"
+        "Your WhatsApp number is not linked yet. Please reply with your registered Email ID (used in the SpotNews app) to verify reporter access.\n\n"
+        "మీ WhatsApp నంబర్ ఇంకా లింక్ కాలేదు. దయచేసి SpotNews యాప్‌లో రిజిస్టర్ చేసిన మీ Email ID పంపండి.\n"
+        "आपका WhatsApp नंबर अभी लिंक नहीं है। कृपया SpotNews ऐप में पंजीकृत अपनी Email ID भेजें।\n\n"
+        "Not registered as a reporter yet? Download & register in the SpotNews app:\n"
+        f"{app_url}"
+    )
+
+
+def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str, Any]:
+    """
+    Verifies a first-time WhatsApp reporter by their SpotNews registered email
+    against `public.profiles` and `public.reporter_applications`.
+    """
+    clean_email = _extract_email_address(raw_email)
+    full_phone, _ = normalize_phone_digits(raw_phone) if raw_phone else ("", "")
+    if not clean_email:
+        return {
+            "authorized": False,
+            "reason": "not_registered",
+            "phone": full_phone,
+            "message": _build_unauthorized_reporter_message("not_registered"),
+        }
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id::text,
+                       COALESCE(full_name, ''),
+                       COALESCE(email, ''),
+                       COALESCE(district, ''),
+                       COALESCE(state, ''),
+                       LOWER(COALESCE(role, 'user'))
+                FROM public.profiles
+                WHERE LOWER(TRIM(COALESCE(email, ''))) = LOWER(%s)
+                ORDER BY CASE
+                    WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin', 'reporter') THEN 0
+                    ELSE 1
+                END
+                LIMIT 1;
+                """,
+                [clean_email],
+            )
+            prow = cursor.fetchone()
+
+            uid = prow[0] if prow else None
+            full_name = (prow[1] if prow else "") or ""
+            district = (prow[3] if prow else "") or ""
+            state = (prow[4] if prow else "") or ""
+            role = (prow[5] if prow else "user") or "user"
+            is_approved_reporter = bool(prow and role in _AUTHORIZED_ROLES)
+
+            if not is_approved_reporter:
+                try:
+                    cursor.execute(
+                        """
+                        SELECT LOWER(COALESCE(status, '')), COALESCE(name, ''), COALESCE(district, ''), COALESCE(state, ''), COALESCE(user_id::text, '')
+                        FROM public.reporter_applications
+                        WHERE (%s <> '' AND user_id::text = %s)
+                           OR LOWER(TRIM(COALESCE(email, ''))) = LOWER(%s)
+                        ORDER BY created_at DESC
+                        LIMIT 1;
+                        """,
+                        [uid or "", uid or "", clean_email],
+                    )
+                    app_row = cursor.fetchone()
+                    if app_row and app_row[0] == "approved":
+                        is_approved_reporter = True
+                        full_name = full_name or app_row[1]
+                        district = district or app_row[2]
+                        state = state or app_row[3]
+                        uid = uid or (app_row[4] or None)
+                        role = "reporter"
+                except Exception:
+                    pass
+
+            if not is_approved_reporter:
+                reason = "not_approved_reporter" if prow else "not_registered"
+                return {
+                    "authorized": False,
+                    "reason": reason,
+                    "user_id": uid,
+                    "phone": full_phone,
+                    "email": clean_email,
+                    "role": role,
+                    "message": _build_unauthorized_reporter_message(reason),
+                }
+
+            return {
+                "authorized": True,
+                "user_id": uid,
+                "full_name": (full_name or "RTI Express Reporter").strip(),
+                "email": clean_email,
+                "phone": full_phone,
+                "district": (district or "").strip(),
+                "state": (state or "").strip(),
+                "role": role,
+            }
+    except Exception as exc:
+        logger.warning("Reporter email lookup failed: %s", type(exc).__name__)
+        return {
+            "authorized": False,
+            "reason": "lookup_error",
+            "phone": full_phone,
+            "message": "Could not verify your reporter account right now. Please try again shortly.",
+        }
+
+
+def _check_saved_verified_email_reporter(full_phone: str) -> Optional[Dict[str, Any]]:
+    draft = get_active_draft(full_phone)
+    saved_email = (draft.get("verified_email") or "").strip().lower()
+    if not saved_email:
+        return None
+    res = identify_reporter_by_email(saved_email, full_phone)
+    return res if res.get("authorized") else None
+
+
 def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
     """
     Identifies a registered RTI Express reporter/admin/superadmin from `public.profiles`
@@ -418,6 +553,9 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                         "state": "Telangana",
                         "role": "superadmin",
                     }
+                email_match = _check_saved_verified_email_reporter(full_phone)
+                if email_match:
+                    return email_match
                 return {
                     "authorized": False,
                     "reason": "not_registered",
@@ -452,6 +590,9 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                     pass
 
             if not is_approved_reporter:
+                email_match = _check_saved_verified_email_reporter(full_phone)
+                if email_match:
+                    return email_match
                 return {
                     "authorized": False,
                     "reason": "not_approved_reporter",
@@ -1835,9 +1976,99 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
     media_id = str(event_payload.get("media_id") or "").strip()
     mime_type = str(event_payload.get("mime_type") or "").strip().lower() or None
 
-    # Only registered/approved reporters can access any bot feature (text, photos, PDFs, or menus).
+    # Only registered/approved reporters (by phone or verified email) can access this bot.
+    draft = get_active_draft(full_phone)
     reporter = identify_reporter_by_phone(full_phone)
     if not reporter.get("authorized"):
+        email_candidate = _extract_email_address(raw_text) if msg_type == "text" else ""
+        if email_candidate:
+            email_rep = identify_reporter_by_email(email_candidate, full_phone)
+            if email_rep.get("authorized"):
+                draft = _bind_reporter_to_draft(draft, email_rep)
+                draft["verified_email"] = email_rep.get("email") or email_candidate
+                draft["email_prompt_pending"] = False
+                pref_lang = (draft.get("preferred_language") or "").strip().lower()
+                if not pref_lang:
+                    draft["language_prompt_pending"] = True
+                    save_active_draft(draft)
+                    prompt_text, prompt_payload = _build_language_prompt_payload(email_rep.get("full_name") or "")
+                    verified_header = f"Email verified ({draft['verified_email']})!\n\n"
+                    prompt_payload["interactive"]["body"]["text"] = (
+                        f"{verified_header}{prompt_payload['interactive']['body']['text']}"
+                    )
+                    full_prompt_text = f"{verified_header}{prompt_text}"
+                    sent, status_code = _send_result_reply(
+                        full_phone,
+                        {"reply_text": full_prompt_text, "reply_payload": prompt_payload},
+                        full_prompt_text,
+                    )
+                    return {
+                        "success": True,
+                        "authorized": True,
+                        "action": "EMAIL_VERIFIED",
+                        "email": draft["verified_email"],
+                        "recipient": full_phone,
+                        "reply_text": full_prompt_text,
+                        "reply_sent": sent,
+                        "reply_status_code": status_code,
+                    }
+                save_active_draft(draft)
+                lang = _resolve_chat_language(draft)
+                reply_text = _wa_msg(lang, "language_selected")
+                sent, status_code = send_whatsapp_message(
+                    full_phone,
+                    {"type": "text", "text": {"body": reply_text}},
+                )
+                return {
+                    "success": True,
+                    "authorized": True,
+                    "action": "EMAIL_VERIFIED",
+                    "email": draft["verified_email"],
+                    "recipient": full_phone,
+                    "reply_text": reply_text,
+                    "reply_sent": sent,
+                    "reply_status_code": status_code,
+                }
+
+            draft["email_prompt_pending"] = False
+            save_active_draft(draft)
+            deny_text = email_rep.get("message") or _build_unauthorized_reporter_message("not_registered")
+            sent, status_code = send_whatsapp_message(
+                full_phone,
+                {"type": "text", "text": {"body": deny_text}},
+            )
+            return {
+                "success": False,
+                "authorized": False,
+                "action": "UNAUTHORIZED",
+                "reason": email_rep.get("reason") or "not_registered",
+                "recipient": full_phone,
+                "reply_text": deny_text,
+                "reply_sent": sent,
+                "reply_status_code": status_code,
+            }
+
+        if not draft.get("email_prompt_pending"):
+            draft["email_prompt_pending"] = True
+            save_active_draft(draft)
+            email_prompt = _build_email_prompt_message()
+            sent, status_code = send_whatsapp_message(
+                full_phone,
+                {"type": "text", "text": {"body": email_prompt}},
+            )
+            return {
+                "success": False,
+                "authorized": False,
+                "action": "EMAIL_PROMPT",
+                "reason": "awaiting_email",
+                "recipient": full_phone,
+                "reply_text": email_prompt,
+                "reply_sent": sent,
+                "reply_status_code": status_code,
+            }
+
+        draft["email_prompt_pending"] = False
+        save_active_draft(draft)
         deny_text = reporter.get("message") or _build_unauthorized_reporter_message("not_registered")
         sent, status_code = send_whatsapp_message(
             full_phone,
@@ -1854,7 +2085,6 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
             "reply_status_code": status_code,
         }
 
-    draft = get_active_draft(full_phone)
     lang = _resolve_chat_language(draft)
 
     if msg_type == "image":

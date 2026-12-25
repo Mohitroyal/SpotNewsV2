@@ -607,17 +607,85 @@ class WhatsAppPhase2Tests(SimpleTestCase):
             patch("core.services.whatsapp_phase2_service.send_whatsapp_message", return_value=(True, 200)) as mock_send,
             patch("core.services.whatsapp_phase2_service.lookup_stored_daily_edition") as mock_pdf,
         ):
+            # First unknown contact asks for registered Email ID (with SpotNews app registration link)
+            r1 = handle_normalized_whatsapp_event(
+                {"event_type": "message", "message_id": "w1", "sender": "919000011111", "message_type": "text", "text": "HI"}
+            )
+            self.assertFalse(r1["success"])
+            self.assertEqual(r1["action"], "EMAIL_PROMPT")
+            self.assertIn("play.google.com/store/apps/details?id=com.newscraft.mobile", r1["reply_text"])
+
+            # Invalid email or subsequent unauthorized attempts are strictly blocked with registration link
             for evt in (
-                {"event_type": "message", "message_id": "w1", "sender": "919000011111", "message_type": "text", "text": "HI"},
+                {"event_type": "message", "message_id": "w1b", "sender": "919000011111", "message_type": "text", "text": "notregistered@example.com"},
                 {"event_type": "message", "message_id": "w2", "sender": "919000011111", "message_type": "text", "text": "TODAY PDF"},
                 {"event_type": "message", "message_id": "w3", "sender": "919000011111", "message_type": "image", "media_id": "m1"},
                 {"event_type": "message", "message_id": "w4", "sender": "919000011111", "message_type": "sticker"},
             ):
                 res = handle_normalized_whatsapp_event(evt)
                 self.assertFalse(res["success"])
-                self.assertEqual(res["action"], "UNAUTHORIZED")
+                self.assertIn(res["action"], ("UNAUTHORIZED", "EMAIL_PROMPT"))
                 self.assertIn("play.google.com/store/apps/details?id=com.newscraft.mobile", res["reply_text"])
-                self.assertIn("register as a reporter", res["reply_text"].lower())
+
+            # Explicitly verify unregistered email returns UNAUTHORIZED + register instructions
+            r_bad_email = handle_normalized_whatsapp_event(
+                {"event_type": "message", "message_id": "w5", "sender": "919000011111", "message_type": "text", "text": "unknown@example.com"}
+            )
+            self.assertEqual(r_bad_email["action"], "UNAUTHORIZED")
+            self.assertIn("register as a reporter", r_bad_email["reply_text"].lower())
 
         mock_pdf.assert_not_called()
-        self.assertEqual(mock_send.call_count, 4)
+        self.assertEqual(mock_send.call_count, 6)
+
+    def test_first_time_email_reporter_verifies_email_chooses_language_and_remembers_access(self):
+        mock_cursor = MagicMock()
+        # Call order:
+        # 1. profiles by phone -> None
+        # 2. profiles by email -> verified reporter row
+        # 3. saved verified_email check on subsequent messages -> profiles by phone -> None, profiles by email -> row
+        reporter_profile_row = (
+            "22222222-2222-4222-8222-222222222222",
+            "Sita Reporter",
+            "sita@rtiexpress.in",
+            "Warangal",
+            "Telangana",
+            "reporter",
+        )
+        mock_cursor.fetchone.side_effect = [
+            None,                  # msg1 ("HI"): phone lookup -> None -> EMAIL_PROMPT
+            None,                  # msg2 (email): phone lookup -> None
+            reporter_profile_row,  # msg2 (email): email lookup -> approved reporter
+            None,                  # msg3 ("1"): phone lookup -> None
+            reporter_profile_row,  # msg3 ("1"): saved verified_email lookup -> approved reporter
+            None,                  # msg3 (process_whatsapp_text): phone lookup -> None
+            reporter_profile_row,  # msg3 (process_whatsapp_text): saved verified_email lookup -> approved reporter
+        ]
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with (
+            patch("core.services.whatsapp_phase2_service.connection", mock_conn),
+            patch("core.services.whatsapp_phase2_service.send_whatsapp_message", return_value=(True, 200)) as mock_send,
+        ):
+            r1 = handle_normalized_whatsapp_event(
+                {"event_type": "message", "message_id": "m1", "sender": "919111122222", "message_type": "text", "text": "HI"}
+            )
+            self.assertEqual(r1["action"], "EMAIL_PROMPT")
+
+            r2 = handle_normalized_whatsapp_event(
+                {"event_type": "message", "message_id": "m2", "sender": "919111122222", "message_type": "text", "text": "sita@rtiexpress.in"}
+            )
+            self.assertTrue(r2["authorized"])
+            self.assertEqual(r2["action"], "EMAIL_VERIFIED")
+            self.assertEqual(mock_send.call_args_list[1][0][1]["type"], "interactive")
+
+            # Subsequent message remembers verified email and picks Telugu ("1")
+            r3 = handle_normalized_whatsapp_event(
+                {"event_type": "message", "message_id": "m3", "sender": "919111122222", "message_type": "text", "text": "1"}
+            )
+            self.assertEqual(r3["action"], "LANGUAGE_SELECTED")
+            self.assertEqual(r3["language"], "te")
+            self.assertIn("తెలుగు భాష", r3["reply_text"])
+            self.assertEqual(get_active_draft("919111122222")["verified_email"], "sita@rtiexpress.in")
