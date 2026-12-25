@@ -340,6 +340,34 @@ def detect_language(text: str, fallback_lang: str = "") -> str:
     return (os.getenv("WHATSAPP_DEFAULT_LANGUAGE", "te") or "te").strip().lower()
 
 
+def _get_spotnews_app_url() -> str:
+    return (
+        os.getenv("WHATSAPP_APP_DOWNLOAD_URL")
+        or os.getenv("PLAY_STORE_URL")
+        or "https://play.google.com/store/apps/details?id=com.newscraft.mobile"
+    ).strip()
+
+
+def _build_unauthorized_reporter_message(reason: str) -> str:
+    app_url = _get_spotnews_app_url()
+    if reason == "not_approved_reporter":
+        return (
+            "Only approved RTI Express reporters can access this bot.\n"
+            "Your SpotNews account is not approved as a reporter yet.\n\n"
+            "Please open the SpotNews app and register/complete your reporter profile:\n"
+            f"{app_url}\n\n"
+            "కేవలం ఆమోదించబడిన RTI Express రిపోర్టర్లు మాత్రమే ఈ బాట్‌ను ఉపయోగించగలరు.\n"
+            "केवल स्वीकृत RTI Express रिपोर्टर ही इस बॉट का उपयोग कर सकते हैं।"
+        )
+    return (
+        "Only registered RTI Express reporters can access this bot.\n\n"
+        "Please download the SpotNews app and register as a reporter to use this service:\n"
+        f"{app_url}\n\n"
+        "కేవలం రిజిస్టర్ అయిన RTI Express రిపోర్టర్లకు మాత్రమే ఈ బాట్ అందుబాటులో ఉంటుంది. దయచేసి యాప్‌లో రిపోర్టర్‌గా రిజిస్టర్ అవ్వండి.\n"
+        "केवल पंजीकृत RTI Express रिपोर्टर ही इस बॉट का उपयोग कर सकते हैं। कृपया ऐप डाउनलोड करके रिपोर्टर के रूप में रजिस्टर करें।"
+    )
+
+
 def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
     """
     Identifies a registered RTI Express reporter/admin/superadmin from `public.profiles`
@@ -394,10 +422,7 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                     "authorized": False,
                     "reason": "not_registered",
                     "phone": full_phone,
-                    "message": (
-                        "Your WhatsApp number is not linked to an approved RTI Express reporter account. "
-                        "Please message from your registered reporter mobile number or apply inside the SpotNews app."
-                    ),
+                    "message": _build_unauthorized_reporter_message("not_registered"),
                 }
 
             uid, full_name, email, _, district, state, role = prow
@@ -433,10 +458,7 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                     "user_id": uid,
                     "phone": full_phone,
                     "role": role,
-                    "message": (
-                        "Your SpotNews account is not approved as an active reporter yet. "
-                        "Once approved in the SpotNews app, you can submit news here."
-                    ),
+                    "message": _build_unauthorized_reporter_message("not_approved_reporter"),
                 }
 
             return {
@@ -1812,6 +1834,25 @@ def handle_normalized_whatsapp_event(event_payload: Dict[str, Any]) -> Dict[str,
     raw_text = str(event_payload.get("text") or "").strip()
     media_id = str(event_payload.get("media_id") or "").strip()
     mime_type = str(event_payload.get("mime_type") or "").strip().lower() or None
+
+    # Only registered/approved reporters can access any bot feature (text, photos, PDFs, or menus).
+    reporter = identify_reporter_by_phone(full_phone)
+    if not reporter.get("authorized"):
+        deny_text = reporter.get("message") or _build_unauthorized_reporter_message("not_registered")
+        sent, status_code = send_whatsapp_message(
+            full_phone,
+            {"type": "text", "text": {"body": deny_text}},
+        )
+        return {
+            "success": False,
+            "authorized": False,
+            "action": "UNAUTHORIZED",
+            "reason": reporter.get("reason") or "not_registered",
+            "recipient": full_phone,
+            "reply_text": deny_text,
+            "reply_sent": sent,
+            "reply_status_code": status_code,
+        }
 
     draft = get_active_draft(full_phone)
     lang = _resolve_chat_language(draft)

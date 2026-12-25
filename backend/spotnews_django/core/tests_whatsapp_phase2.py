@@ -415,6 +415,10 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         }
         with (
             patch(
+                "core.services.whatsapp_phase2_service.identify_reporter_by_phone",
+                return_value=_sample_reporter(),
+            ),
+            patch(
                 "core.services.whatsapp_phase2_service.lookup_stored_daily_edition",
                 return_value={
                     "found": True,
@@ -589,3 +593,31 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertEqual(msgs[0]["message_type"], "interactive")
         self.assertEqual(msgs[0]["media_id"], "lang_te")
         self.assertEqual(msgs[0]["text"], "1. తెలుగు")
+
+    def test_non_reporter_is_blocked_everywhere_and_receives_app_registration_link(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.return_value = None
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with (
+            patch("core.services.whatsapp_phase2_service.connection", mock_conn),
+            patch("core.services.whatsapp_phase2_service.send_whatsapp_message", return_value=(True, 200)) as mock_send,
+            patch("core.services.whatsapp_phase2_service.lookup_stored_daily_edition") as mock_pdf,
+        ):
+            for evt in (
+                {"event_type": "message", "message_id": "w1", "sender": "919000011111", "message_type": "text", "text": "HI"},
+                {"event_type": "message", "message_id": "w2", "sender": "919000011111", "message_type": "text", "text": "TODAY PDF"},
+                {"event_type": "message", "message_id": "w3", "sender": "919000011111", "message_type": "image", "media_id": "m1"},
+                {"event_type": "message", "message_id": "w4", "sender": "919000011111", "message_type": "sticker"},
+            ):
+                res = handle_normalized_whatsapp_event(evt)
+                self.assertFalse(res["success"])
+                self.assertEqual(res["action"], "UNAUTHORIZED")
+                self.assertIn("play.google.com/store/apps/details?id=com.newscraft.mobile", res["reply_text"])
+                self.assertIn("register as a reporter", res["reply_text"].lower())
+
+        mock_pdf.assert_not_called()
+        self.assertEqual(mock_send.call_count, 4)
