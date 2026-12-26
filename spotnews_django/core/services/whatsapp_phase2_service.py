@@ -67,7 +67,7 @@ _WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
             "2. Send detailed news content\n"
             "3. Send 1 or more news photos\n"
             "4. Reply END to generate clipping\n\n"
-            "Other commands: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+            "Other commands: STATUS, REPORT, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
         ),
         "help": (
             "Welcome {name}! RTI Express Reporter Bot:\n"
@@ -75,7 +75,7 @@ _WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
             "2. Send detailed news content\n"
             "3. Send 1 or more news photos\n"
             "4. Reply END to generate clipping\n"
-            "Other commands: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+            "Other commands: STATUS, REPORT, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
         ),
         "draft_cleared": "Active news draft cleared. Send a new headline or photo whenever you are ready.",
         "draft_status": (
@@ -138,7 +138,7 @@ _WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
             "2. పూర్తి వార్త వివరాలు పంపండి\n"
             "3. 1 లేదా అంతకంటే ఎక్కువ ఫోటోలు పంపండి\n"
             "4. క్లిప్పింగ్ తయారు చేయడానికి END అని పంపండి\n\n"
-            "ఇతర కమాండ్‌లు: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+            "ఇతర కమాండ్‌లు: STATUS, REPORT, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
         ),
         "help": (
             "స్వాగతం {name}! RTI Express రిపోర్టర్ బాట్:\n"
@@ -146,7 +146,7 @@ _WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
             "2. పూర్తి వార్త వివరాలు పంపండి\n"
             "3. 1 లేదా అంతకంటే ఎక్కువ ఫోటోలు పంపండి\n"
             "4. క్లిప్పింగ్ తయారు చేయడానికి END అని పంపండి\n"
-            "ఇతర కమాండ్‌లు: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+            "ఇతర కమాండ్‌లు: STATUS, REPORT, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
         ),
         "draft_cleared": "ప్రస్తుత వార్త డ్రాఫ్ట్ క్లియర్ చేయబడింది. మీరు సిద్ధంగా ఉన్నప్పుడు కొత్త శీర్షిక లేదా ఫోటో పంపండి.",
         "draft_status": (
@@ -191,7 +191,7 @@ _WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
             "2. पूरा समाचार विवरण भेजें\n"
             "3. 1 या अधिक समाचार फोटो भेजें\n"
             "4. क्लिपिंग बनाने के लिए END भेजें\n\n"
-            "अन्य कमांड: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+            "अन्य कमांड: STATUS, REPORT, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
         ),
         "help": (
             "स्वागत है {name}! RTI Express रिपोर्टर बॉट:\n"
@@ -199,7 +199,7 @@ _WA_LOCALE_TEXT: Dict[str, Dict[str, str]] = {
             "2. पूरा समाचार विवरण भेजें\n"
             "3. 1 या अधिक फोटो भेजें\n"
             "4. क्लिपिंग बनाने के लिए END भेजें\n"
-            "अन्य कमांड: STATUS, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
+            "अन्य कमांड: STATUS, REPORT, CANCEL, LANGUAGE, TODAY PDF, YESTERDAY PDF, PDF DD-MM-YYYY"
         ),
         "draft_cleared": "सक्रिय समाचार ड्राफ्ट साफ़ कर दिया गया है। जब आप तैयार हों तब नई हेडलाइन या फोटो भेजें।",
         "draft_status": (
@@ -785,6 +785,342 @@ def _draft_summary_dict(draft: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_REPORT_CMD_ALIASES = frozenset(
+    {
+        "REPORT",
+        "MY REPORT",
+        "STATS",
+        "MY STATS",
+        "PROFILE",
+        "ACCOUNT",
+        "SUMMARY",
+        "రిపోర్ట్",
+        "నా రిపోర్ట్",
+        "వివరాలు",
+        "रिपोर्ट",
+        "मेरी रिपोर्ट",
+    }
+)
+
+
+def _format_reporter_report_text(lang: str, report: Dict[str, Any]) -> str:
+    """Formats a reporter's full profile, clipping counts, engagement, and earnings."""
+    top_hl = (report.get("top_headline") or "").strip()
+    top_views = int(report.get("top_headline_views") or 0)
+    id_line = report.get("reporter_id") or "-"
+    card_status = (report.get("id_card_status") or "N/A").upper()
+    valid_until = report.get("valid_until") or "-"
+    loc_str = ", ".join([x for x in (report.get("district"), report.get("state")) if x]) or "-"
+
+    if lang == "te":
+        lines = [
+            f"📊 *RTI Express రిపోర్టర్ రిపోర్ట్ — {report['full_name']}*",
+            "",
+            "👤 *ప్రొఫైల్ వివరాలు:*",
+            f"• పేరు: {report['full_name']}",
+            f"• పాత్ర: {report['role'].upper()}",
+            f"• రిపోర్టర్ ID: {id_line}",
+            f"• ID కార్డు స్థితి: {card_status} (చెల్లుబాటు: {valid_until})",
+            f"• ప్రాంతం: {loc_str}",
+            f"• ఫోన్: +{report['phone'] or '-'}",
+            f"• ఇమెయిల్: {report['email'] or '-'}",
+            "",
+            "📰 *క్లిప్పింగ్స్ వివరాలు:*",
+            f"• మొత్తం క్లిప్పింగ్స్: {report['total_clippings']}",
+            f"• ప్రచురించినవి (Approved/Live): {report['published_clippings']}",
+            f"• పెండింగ్ / ప్రాసెసింగ్: {report['pending_clippings']}",
+            f"• తిరస్కరించబడినవి (Rejected): {report['rejected_clippings']}",
+            f"• ఈరోజు సమర్పించినవి: {report['today_clippings']}",
+            f"• ఈ నెల సమర్పించినవి: {report['month_clippings']}",
+            "",
+            "📈 *వ్యూస్ & ఎంగేజ్‌మెంట్:*",
+            f"• మొత్తం వ్యూస్ (Views): {report['total_views']:,}",
+            f"• లైక్స్ (Likes): {report['total_likes']:,}",
+            f"• కామెంట్స్ (Comments): {report['total_comments']:,}",
+            f"• షేర్స్ (Shares): {report['total_shares']:,}",
+            f"• ఫాలోవర్స్ (Followers): {report['followers_count']:,}",
+            "",
+            "💰 *కాయిన్స్ & ఆదాయం:*",
+            f"• సంపాదించిన కాయిన్స్: {report['earned_coins']:,}",
+            f"• రిడీమ్ చేసినవి: {report['redeemed_coins']:,}",
+            f"• అందుబాటులో ఉన్న కాయిన్స్: {report['available_coins']:,} (₹{report['rupees_value']:,})",
+        ]
+        if top_hl:
+            lines += ["", f"🏆 *టాప్ వార్త:* {top_hl[:90]} ({top_views:,} వ్యూస్)"]
+        return "\n".join(lines)
+
+    if lang == "hi":
+        lines = [
+            f"📊 *RTI Express रिपोर्टर रिपोर्ट — {report['full_name']}*",
+            "",
+            "👤 *प्रोफ़ाइल विवरण:*",
+            f"• नाम: {report['full_name']}",
+            f"• भूमिका: {report['role'].upper()}",
+            f"• रिपोर्टर ID: {id_line}",
+            f"• ID कार्ड स्थिति: {card_status} (वैधता: {valid_until})",
+            f"• क्षेत्र: {loc_str}",
+            f"• फ़ोन: +{report['phone'] or '-'}",
+            f"• ईमेल: {report['email'] or '-'}",
+            "",
+            "📰 *क्लिपिंग विवरण:*",
+            f"• कुल क्लिपिंग्स: {report['total_clippings']}",
+            f"• प्रकाशित (Approved/Live): {report['published_clippings']}",
+            f"• पेंडिंग / प्रोसेसिंग: {report['pending_clippings']}",
+            f"• अस्वीकृत (Rejected): {report['rejected_clippings']}",
+            f"• आज की क्लिपिंग्स: {report['today_clippings']}",
+            f"• इस महीने की क्लिपिंग्स: {report['month_clippings']}",
+            "",
+            "📈 *व्यूज़ और एंगेजमेंट:*",
+            f"• कुल व्यूज़ (Views): {report['total_views']:,}",
+            f"• लाइक्स (Likes): {report['total_likes']:,}",
+            f"• कमेंट्स (Comments): {report['total_comments']:,}",
+            f"• शेयर (Shares): {report['total_shares']:,}",
+            f"• फॉलोअर्स (Followers): {report['followers_count']:,}",
+            "",
+            "💰 *कॉइन्स और कमाई:*",
+            f"• अर्जित कॉइन्स: {report['earned_coins']:,}",
+            f"• रिडीम किए गए: {report['redeemed_coins']:,}",
+            f"• उपलब्ध कॉइन्स: {report['available_coins']:,} (₹{report['rupees_value']:,})",
+        ]
+        if top_hl:
+            lines += ["", f"🏆 *शीर्ष समाचार:* {top_hl[:90]} ({top_views:,} व्यूज़)"]
+        return "\n".join(lines)
+
+    lines = [
+        f"📊 *RTI Express Reporter Report — {report['full_name']}*",
+        "",
+        "👤 *Profile Details:*",
+        f"• Name: {report['full_name']}",
+        f"• Role: {report['role'].upper()}",
+        f"• Reporter ID: {id_line}",
+        f"• ID Card Status: {card_status} (Valid until: {valid_until})",
+        f"• Location: {loc_str}",
+        f"• Phone: +{report['phone'] or '-'}",
+        f"• Email: {report['email'] or '-'}",
+        "",
+        "📰 *Clippings Summary:*",
+        f"• Total Clippings: {report['total_clippings']}",
+        f"• Approved / Live: {report['published_clippings']}",
+        f"• Pending / Processing: {report['pending_clippings']}",
+        f"• Rejected: {report['rejected_clippings']}",
+        f"• Submitted Today: {report['today_clippings']}",
+        f"• Submitted This Month: {report['month_clippings']}",
+        "",
+        "📈 *Views & Engagement:*",
+        f"• Total Views: {report['total_views']:,}",
+        f"• Total Likes: {report['total_likes']:,}",
+        f"• Total Comments: {report['total_comments']:,}",
+        f"• Total Shares: {report['total_shares']:,}",
+        f"• Followers: {report['followers_count']:,}",
+        "",
+        "💰 *Coins & Earnings:*",
+        f"• Earned Coins: {report['earned_coins']:,}",
+        f"• Redeemed Coins: {report['redeemed_coins']:,}",
+        f"• Available Balance: {report['available_coins']:,} coins (₹{report['rupees_value']:,})",
+    ]
+    if top_hl:
+        lines += ["", f"🏆 *Top Story:* {top_hl[:90]} ({top_views:,} views)"]
+    return "\n".join(lines)
+
+
+def get_reporter_detailed_report(reporter: Dict[str, Any], lang: str = "en") -> Dict[str, Any]:
+    """
+    Fetches full reporter profile, clipping counts, views/likes/comments/shares,
+    followers, coins/earnings, and top story for the WhatsApp `REPORT` command.
+    """
+    uid = str(reporter.get("user_id") or "").strip()
+    full_name = (reporter.get("full_name") or "RTI Express Reporter").strip()
+    email = (reporter.get("email") or "").strip()
+    phone = (reporter.get("phone") or "").strip()
+    _, last_10 = normalize_phone_digits(phone)
+    district = (reporter.get("district") or "").strip()
+    state = (reporter.get("state") or "").strip()
+    role = (reporter.get("role") or "reporter").strip()
+
+    now_ist = datetime.now(tz=_IST)
+    today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = today_start.replace(day=1)
+
+    total_clippings = 0
+    published_clippings = 0
+    pending_clippings = 0
+    rejected_clippings = 0
+    today_clippings = 0
+    month_clippings = 0
+    total_views = 0
+    total_likes = 0
+    total_comments = 0
+    total_shares = 0
+    post_coins_sum = 0
+    top_headline = ""
+    top_headline_views = 0
+    followers_count = 0
+    redeemed_coins = 0
+    reporter_id = ""
+    id_card_status = ""
+    valid_until = ""
+
+    try:
+        with connection.cursor() as cursor:
+            where_clause = "user_id::text = %s" if uid else "custom_layout->>'reporterName' = %s"
+            where_param = uid if uid else full_name
+
+            cursor.execute(
+                f"""
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE COALESCE(is_posted, FALSE) = TRUE OR LOWER(COALESCE(status, '')) = 'approved'),
+                    COUNT(*) FILTER (WHERE COALESCE(is_posted, FALSE) = FALSE AND LOWER(COALESCE(status, '')) NOT IN ('approved', 'rejected')),
+                    COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'rejected'),
+                    COUNT(*) FILTER (WHERE created_at >= %s),
+                    COUNT(*) FILTER (WHERE created_at >= %s),
+                    COALESCE(SUM(CASE WHEN COALESCE(is_posted, FALSE) = TRUE AND LOWER(COALESCE(status, '')) <> 'rejected' THEN COALESCE(views_count, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(is_posted, FALSE) = TRUE AND LOWER(COALESCE(status, '')) <> 'rejected' THEN COALESCE(likes_count, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(is_posted, FALSE) = TRUE AND LOWER(COALESCE(status, '')) <> 'rejected' THEN COALESCE(comments_count, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(is_posted, FALSE) = TRUE AND LOWER(COALESCE(status, '')) <> 'rejected' THEN COALESCE(shares_count, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN COALESCE(is_posted, FALSE) = TRUE AND LOWER(COALESCE(status, '')) <> 'rejected' THEN
+                        (COALESCE(views_count, 0) / 100) + (COALESCE(likes_count, 0) / 50) + ((COALESCE(comments_count, 0) / 25) * 2) + ((COALESCE(shares_count, 0) / 50) * 5)
+                    ELSE 0 END), 0)
+                FROM public.clippings
+                WHERE {where_clause};
+                """,
+                [today_start, month_start, where_param],
+            )
+            crow = cursor.fetchone()
+            if crow:
+                total_clippings = int(crow[0] or 0)
+                published_clippings = int(crow[1] or 0)
+                pending_clippings = int(crow[2] or 0)
+                rejected_clippings = int(crow[3] or 0)
+                today_clippings = int(crow[4] or 0)
+                month_clippings = int(crow[5] or 0)
+                total_views = int(crow[6] or 0)
+                total_likes = int(crow[7] or 0)
+                total_comments = int(crow[8] or 0)
+                total_shares = int(crow[9] or 0)
+                post_coins_sum = int(crow[10] or 0)
+
+            try:
+                cursor.execute(
+                    f"""
+                    SELECT COALESCE(headline, ''), COALESCE(views_count, 0)
+                    FROM public.clippings
+                    WHERE {where_clause}
+                      AND LOWER(COALESCE(status, '')) <> 'rejected'
+                    ORDER BY COALESCE(views_count, 0) DESC, created_at DESC
+                    LIMIT 1;
+                    """,
+                    [where_param],
+                )
+                trow = cursor.fetchone()
+                if trow and trow[0]:
+                    top_headline = str(trow[0]).strip()
+                    top_headline_views = int(trow[1] or 0)
+            except Exception:
+                pass
+
+            if uid or full_name:
+                try:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM public.reporter_follows WHERE reporter_id = %s;",
+                        [uid or full_name],
+                    )
+                    frow = cursor.fetchone()
+                    if frow:
+                        followers_count = int(frow[0] or 0)
+                except Exception:
+                    pass
+
+            if uid:
+                try:
+                    cursor.execute(
+                        """
+                        SELECT COALESCE(SUM(coins_redeemed), 0)
+                        FROM public.redeem_requests
+                        WHERE user_id = %s::uuid
+                          AND LOWER(COALESCE(status, '')) IN ('pending', 'completed');
+                        """,
+                        [uid],
+                    )
+                    rrow = cursor.fetchone()
+                    if rrow:
+                        redeemed_coins = int(rrow[0] or 0)
+                except Exception:
+                    pass
+
+            try:
+                cursor.execute(
+                    """
+                    SELECT COALESCE(reporter_id, ''),
+                           COALESCE(id_card_status, ''),
+                           CASE WHEN valid_until IS NOT NULL THEN TO_CHAR(valid_until AT TIME ZONE 'Asia/Kolkata', 'DD-MM-YYYY') ELSE '' END,
+                           COALESCE(district, ''),
+                           COALESCE(state, '')
+                    FROM public.reporter_applications
+                    WHERE (%s <> '' AND user_id::text = %s)
+                       OR (%s <> '' AND LOWER(TRIM(COALESCE(email, ''))) = LOWER(%s))
+                       OR (%s <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s)
+                    ORDER BY CASE WHEN LOWER(COALESCE(status, '')) IN ('approved', 'active') THEN 0 ELSE 1 END,
+                             created_at DESC
+                    LIMIT 1;
+                    """,
+                    [uid, uid, email, email, last_10, last_10],
+                )
+                arow = cursor.fetchone()
+                if arow:
+                    reporter_id = str(arow[0] or "").strip()
+                    id_card_status = str(arow[1] or "").strip()
+                    valid_until = str(arow[2] or "").strip()
+                    district = district or str(arow[3] or "").strip()
+                    state = state or str(arow[4] or "").strip()
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.warning("Reporter report query error: %s", type(exc).__name__)
+
+    aggregate_coins = (
+        (total_views // 100)
+        + (total_likes // 50)
+        + ((total_comments // 25) * 2)
+        + ((total_shares // 50) * 5)
+    )
+    earned_coins = max(post_coins_sum, aggregate_coins)
+    available_coins = max(0, earned_coins - redeemed_coins)
+    rupees_value = available_coins // 10
+
+    report_data: Dict[str, Any] = {
+        "user_id": uid,
+        "full_name": full_name,
+        "email": email,
+        "phone": phone,
+        "district": district,
+        "state": state,
+        "role": role,
+        "reporter_id": reporter_id,
+        "id_card_status": id_card_status,
+        "valid_until": valid_until,
+        "total_clippings": total_clippings,
+        "published_clippings": published_clippings,
+        "pending_clippings": pending_clippings,
+        "rejected_clippings": rejected_clippings,
+        "today_clippings": today_clippings,
+        "month_clippings": month_clippings,
+        "total_views": total_views,
+        "total_likes": total_likes,
+        "total_comments": total_comments,
+        "total_shares": total_shares,
+        "followers_count": followers_count,
+        "earned_coins": earned_coins,
+        "redeemed_coins": redeemed_coins,
+        "available_coins": available_coins,
+        "rupees_value": rupees_value,
+        "top_headline": top_headline,
+        "top_headline_views": top_headline_views,
+    }
+    report_data["reply_text"] = _format_reporter_report_text(lang, report_data)
+    return report_data
+
+
 def process_whatsapp_text(
     raw_phone: str,
     raw_text: str,
@@ -856,6 +1192,18 @@ def process_whatsapp_text(
             "recipient": full_phone,
             "reply_text": _wa_msg(lang, "draft_cleared"),
             "draft": _draft_summary_dict(get_active_draft(full_phone)),
+        }
+
+    if upper in _REPORT_CMD_ALIASES:
+        report = get_reporter_detailed_report(reporter, lang=lang)
+        return {
+            "success": True,
+            "authorized": True,
+            "action": "REPORTER_REPORT",
+            "recipient": full_phone,
+            "report": {k: v for k, v in report.items() if k != "reply_text"},
+            "reply_text": report["reply_text"],
+            "draft": _draft_summary_dict(draft),
         }
 
     if upper in ("STATUS", "DRAFT"):

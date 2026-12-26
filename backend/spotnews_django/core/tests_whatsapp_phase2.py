@@ -695,3 +695,47 @@ class WhatsAppPhase2Tests(SimpleTestCase):
             self.assertEqual(r3["language"], "te")
             self.assertIn("తెలుగు భాష", r3["reply_text"])
             self.assertEqual(get_active_draft("919111122222")["verified_email"], "sita@rtiexpress.in")
+
+    def test_reporter_report_command_returns_full_stats_in_chosen_language(self):
+        mock_cursor = MagicMock()
+        mock_cursor.fetchone.side_effect = [
+            # English run: clippings summary, top story, followers, redeemed, reporter_applications
+            (25, 21, 3, 1, 2, 12, 18500, 950, 120, 310, 230),
+            ("Warangal Road Repair", 4200),
+            (64,),
+            (100,),
+            ("RTI-HYD-102", "paid", "31-12-2027", "Hyderabad", "Telangana"),
+            # Telugu run: same reporter stats formatted in Telugu
+            (25, 21, 3, 1, 2, 12, 18500, 950, 120, 310, 230),
+            ("వరంగల్ రహదారి", 4200),
+            (64,),
+            (100,),
+            ("RTI-HYD-102", "paid", "31-12-2027", "Hyderabad", "Telangana"),
+        ]
+        mock_cm = MagicMock()
+        mock_cm.__enter__.return_value = mock_cursor
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cm
+
+        with (
+            patch("core.services.whatsapp_phase2_service.identify_reporter_by_phone", return_value=_sample_reporter()),
+            patch("core.services.whatsapp_phase2_service.connection", mock_conn),
+        ):
+            res_en = process_whatsapp_text("919876543210", "REPORT")
+            self.assertTrue(res_en["success"])
+            self.assertEqual(res_en["action"], "REPORTER_REPORT")
+            self.assertEqual(res_en["report"]["total_clippings"], 25)
+            self.assertEqual(res_en["report"]["total_views"], 18500)
+            self.assertEqual(res_en["report"]["followers_count"], 64)
+            self.assertEqual(res_en["report"]["available_coins"], 142)
+            self.assertEqual(res_en["report"]["rupees_value"], 14)
+            self.assertIn("Total Clippings: 25", res_en["reply_text"])
+            self.assertIn("18,500", res_en["reply_text"])
+            self.assertIn("RTI-HYD-102", res_en["reply_text"])
+            self.assertIn("Warangal Road Repair", res_en["reply_text"])
+
+            save_active_draft({"sender_phone": "919876543210", "preferred_language": "te"})
+            res_te = process_whatsapp_text("919876543210", "REPORT")
+            self.assertEqual(res_te["action"], "REPORTER_REPORT")
+            self.assertIn("మొత్తం క్లిప్పింగ్స్: 25", res_te["reply_text"])
+            self.assertIn("మొత్తం వ్యూస్ (Views): 18,500", res_te["reply_text"])
