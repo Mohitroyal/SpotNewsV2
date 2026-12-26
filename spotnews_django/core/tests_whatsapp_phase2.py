@@ -29,6 +29,7 @@ def _sample_reporter(**overrides):
         "phone": "919876543210",
         "district": "Hyderabad",
         "state": "Telangana",
+        "avatar_url": "https://example.supabase.co/storage/v1/object/public/newscraft/avatars/ramesh.jpg",
         "role": "reporter",
     }
     base.update(overrides)
@@ -170,6 +171,11 @@ class WhatsAppPhase2Tests(SimpleTestCase):
         self.assertEqual(res["template_id"], "rti_express")
         self.assertEqual(res["image_count"], 1)
         mock_executor.submit.assert_called_once()
+        submitted_gen_data = mock_executor.submit.call_args[0][2]
+        self.assertEqual(
+            submitted_gen_data["reporter_image"],
+            "https://example.supabase.co/storage/v1/object/public/newscraft/avatars/ramesh.jpg",
+        )
         # Draft cleared after queuing clipping
         post_draft = get_active_draft("919876543210")
         self.assertEqual(post_draft["headline"], "")

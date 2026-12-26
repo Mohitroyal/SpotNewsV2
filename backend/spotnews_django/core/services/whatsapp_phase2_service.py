@@ -413,21 +413,44 @@ def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str,
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id::text,
-                       COALESCE(full_name, ''),
-                       COALESCE(email, ''),
-                       COALESCE(district, ''),
-                       COALESCE(state, ''),
-                       LOWER(COALESCE(role, 'user'))
-                FROM public.profiles
-                WHERE LOWER(TRIM(COALESCE(email, ''))) = LOWER(%s)
+                SELECT p.id::text,
+                       COALESCE(p.full_name, ''),
+                       COALESCE(p.email, ''),
+                       COALESCE(p.district, ''),
+                       COALESCE(p.state, ''),
+                       LOWER(COALESCE(p.role, 'user')),
+                       CASE
+                           WHEN COALESCE(TRIM(p.avatar_url), '') <> ''
+                                AND p.avatar_url NOT ILIKE '%%googleusercontent.com%%'
+                                AND p.avatar_url NOT ILIKE '%%lh3.google%%'
+                           THEN TRIM(p.avatar_url)
+                           ELSE COALESCE(
+                               (
+                                   SELECT NULLIF(TRIM(ra.photo_url), '')
+                                   FROM public.reporter_applications ra
+                                   WHERE (ra.user_id = p.id
+                                          OR LOWER(TRIM(COALESCE(ra.email, ''))) = LOWER(%s))
+                                     AND COALESCE(TRIM(ra.photo_url), '') <> ''
+                                   ORDER BY CASE
+                                                WHEN LOWER(COALESCE(ra.status, '')) IN ('approved', 'active') THEN 0
+                                                ELSE 1
+                                            END,
+                                            ra.created_at DESC
+                                   LIMIT 1
+                               ),
+                               NULLIF(TRIM(p.avatar_url), ''),
+                               ''
+                           )
+                       END AS resolved_avatar_url
+                FROM public.profiles p
+                WHERE LOWER(TRIM(COALESCE(p.email, ''))) = LOWER(%s)
                 ORDER BY CASE
-                    WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin', 'reporter') THEN 0
+                    WHEN LOWER(COALESCE(p.role, '')) IN ('superadmin', 'admin', 'reporter') THEN 0
                     ELSE 1
                 END
                 LIMIT 1;
                 """,
-                [clean_email],
+                [clean_email, clean_email],
             )
             prow = cursor.fetchone()
 
@@ -436,13 +459,14 @@ def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str,
             district = (prow[3] if prow else "") or ""
             state = (prow[4] if prow else "") or ""
             role = (prow[5] if prow else "user") or "user"
+            avatar_url = (str(prow[6]).strip() if prow and len(prow) > 6 and prow[6] else "")
             is_approved_reporter = bool(prow and role in _AUTHORIZED_ROLES)
 
             if not is_approved_reporter:
                 try:
                     cursor.execute(
                         """
-                        SELECT LOWER(COALESCE(status, '')), COALESCE(name, ''), COALESCE(district, ''), COALESCE(state, ''), COALESCE(user_id::text, '')
+                        SELECT LOWER(COALESCE(status, '')), COALESCE(name, ''), COALESCE(district, ''), COALESCE(state, ''), COALESCE(user_id::text, ''), COALESCE(photo_url, '')
                         FROM public.reporter_applications
                         WHERE (%s <> '' AND user_id::text = %s)
                            OR LOWER(TRIM(COALESCE(email, ''))) = LOWER(%s)
@@ -458,6 +482,8 @@ def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str,
                         district = district or app_row[2]
                         state = state or app_row[3]
                         uid = uid or (app_row[4] or None)
+                        if not avatar_url and len(app_row) > 5 and app_row[5]:
+                            avatar_url = str(app_row[5]).strip()
                         role = "reporter"
                 except Exception:
                     pass
@@ -482,6 +508,7 @@ def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str,
                 "phone": full_phone,
                 "district": (district or "").strip(),
                 "state": (state or "").strip(),
+                "avatar_url": avatar_url,
                 "role": role,
             }
     except Exception as exc:
@@ -522,22 +549,45 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id::text,
-                       COALESCE(full_name, ''),
-                       COALESCE(email, ''),
-                       COALESCE(phone_number, phone, ''),
-                       COALESCE(district, ''),
-                       COALESCE(state, ''),
-                       LOWER(COALESCE(role, 'user'))
-                FROM public.profiles
-                WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone_number, phone, ''), '\\D', '', 'g'), 10) = %s
+                SELECT p.id::text,
+                       COALESCE(p.full_name, ''),
+                       COALESCE(p.email, ''),
+                       COALESCE(p.phone_number, p.phone, ''),
+                       COALESCE(p.district, ''),
+                       COALESCE(p.state, ''),
+                       LOWER(COALESCE(p.role, 'user')),
+                       CASE
+                           WHEN COALESCE(TRIM(p.avatar_url), '') <> ''
+                                AND p.avatar_url NOT ILIKE '%%googleusercontent.com%%'
+                                AND p.avatar_url NOT ILIKE '%%lh3.google%%'
+                           THEN TRIM(p.avatar_url)
+                           ELSE COALESCE(
+                               (
+                                   SELECT NULLIF(TRIM(ra.photo_url), '')
+                                   FROM public.reporter_applications ra
+                                   WHERE (ra.user_id = p.id
+                                          OR RIGHT(REGEXP_REPLACE(COALESCE(ra.phone, ''), '\\D', '', 'g'), 10) = %s)
+                                     AND COALESCE(TRIM(ra.photo_url), '') <> ''
+                                   ORDER BY CASE
+                                                WHEN LOWER(COALESCE(ra.status, '')) IN ('approved', 'active') THEN 0
+                                                ELSE 1
+                                            END,
+                                            ra.created_at DESC
+                                   LIMIT 1
+                               ),
+                               NULLIF(TRIM(p.avatar_url), ''),
+                               ''
+                           )
+                       END AS resolved_avatar_url
+                FROM public.profiles p
+                WHERE RIGHT(REGEXP_REPLACE(COALESCE(p.phone_number, p.phone, ''), '\\D', '', 'g'), 10) = %s
                 ORDER BY CASE
-                    WHEN LOWER(COALESCE(role, '')) IN ('superadmin', 'admin', 'reporter') THEN 0
+                    WHEN LOWER(COALESCE(p.role, '')) IN ('superadmin', 'admin', 'reporter') THEN 0
                     ELSE 1
                 END
                 LIMIT 1;
                 """,
-                [last_10],
+                [last_10, last_10],
             )
             prow = cursor.fetchone()
 
@@ -551,6 +601,7 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                         "phone": full_phone,
                         "district": "Hyderabad",
                         "state": "Telangana",
+                        "avatar_url": "",
                         "role": "superadmin",
                     }
                 email_match = _check_saved_verified_email_reporter(full_phone)
@@ -563,14 +614,15 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                     "message": _build_unauthorized_reporter_message("not_registered"),
                 }
 
-            uid, full_name, email, _, district, state, role = prow
+            uid, full_name, email, _, district, state, role = prow[:7]
+            avatar_url = (str(prow[7]).strip() if len(prow) > 7 and prow[7] else "")
             is_approved_reporter = role in _AUTHORIZED_ROLES or last_10 in _VERIFIED_FALLBACK_PHONES
 
             if not is_approved_reporter:
                 try:
                     cursor.execute(
                         """
-                        SELECT LOWER(COALESCE(status, '')), COALESCE(name, ''), COALESCE(district, ''), COALESCE(state, '')
+                        SELECT LOWER(COALESCE(status, '')), COALESCE(name, ''), COALESCE(district, ''), COALESCE(state, ''), COALESCE(photo_url, '')
                         FROM public.reporter_applications
                         WHERE user_id::text = %s
                            OR RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) = %s
@@ -585,6 +637,8 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                         full_name = full_name or app_row[1]
                         district = district or app_row[2]
                         state = state or app_row[3]
+                        if not avatar_url and len(app_row) > 4 and app_row[4]:
+                            avatar_url = str(app_row[4]).strip()
                         role = "reporter"
                 except Exception:
                     pass
@@ -610,6 +664,7 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                 "phone": full_phone,
                 "district": (district or "").strip(),
                 "state": (state or "").strip(),
+                "avatar_url": avatar_url,
                 "role": role,
             }
     except Exception as exc:
@@ -1434,6 +1489,8 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
     )
     initial_progress = 8 if not admitted_now else 15
 
+    reporter_image = (reporter.get("avatar_url") or reporter.get("reporter_image") or "").strip()
+
     gen_data: Dict[str, Any] = {
         "headline": headline,
         "article_content": article_content,
@@ -1443,6 +1500,8 @@ def submit_whatsapp_done(raw_phone: str, message_id: str = "") -> Dict[str, Any]
         "image_urls": image_urls,
         "image_url": image_urls[0] if image_urls else "",
         "reporter_name": reporter.get("full_name") or "RTI Express Reporter",
+        "reporter_image": reporter_image,
+        "reporterImage": reporter_image,
         "email": reporter.get("email") or "",
         "state": req_state,
         "district": req_district,
