@@ -439,6 +439,31 @@ def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str,
                                    LIMIT 1
                                ),
                                NULLIF(TRIM(p.avatar_url), ''),
+                               (
+                                   SELECT NULLIF(TRIM(u.avatar_url), '')
+                                   FROM public.users u
+                                   WHERE (u.id = p.id OR u.supabase_id = p.id OR LOWER(TRIM(COALESCE(u.email, ''))) = LOWER(%s))
+                                     AND COALESCE(TRIM(u.avatar_url), '') <> ''
+                                   LIMIT 1
+                               ),
+                               (
+                                   SELECT COALESCE(
+                                       NULLIF(TRIM(au.raw_user_meta_data->>'avatar_url'), ''),
+                                       NULLIF(TRIM(au.raw_user_meta_data->>'picture'), '')
+                                   )
+                                   FROM auth.users au
+                                   WHERE au.id = p.id
+                                   LIMIT 1
+                               ),
+                               (
+                                   SELECT NULLIF(TRIM(c.custom_layout->>'reporter_image'), '')
+                                   FROM public.clippings c
+                                   WHERE c.user_id = p.id
+                                     AND COALESCE(TRIM(c.custom_layout->>'reporter_image'), '') <> ''
+                                     AND COALESCE(c.custom_layout->>'reporter_image', '') <> '[inline-data-uri]'
+                                   ORDER BY c.created_at DESC
+                                   LIMIT 1
+                               ),
                                ''
                            )
                        END AS resolved_avatar_url
@@ -450,7 +475,7 @@ def identify_reporter_by_email(raw_email: str, raw_phone: str = "") -> Dict[str,
                 END
                 LIMIT 1;
                 """,
-                [clean_email, clean_email],
+                [clean_email, clean_email, clean_email],
             )
             prow = cursor.fetchone()
 
@@ -576,6 +601,31 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                                    LIMIT 1
                                ),
                                NULLIF(TRIM(p.avatar_url), ''),
+                               (
+                                   SELECT NULLIF(TRIM(u.avatar_url), '')
+                                   FROM public.users u
+                                   WHERE (u.id = p.id OR u.supabase_id = p.id OR RIGHT(REGEXP_REPLACE(COALESCE(u.phone_number, ''), '\\D', '', 'g'), 10) = %s)
+                                     AND COALESCE(TRIM(u.avatar_url), '') <> ''
+                                   LIMIT 1
+                               ),
+                               (
+                                   SELECT COALESCE(
+                                       NULLIF(TRIM(au.raw_user_meta_data->>'avatar_url'), ''),
+                                       NULLIF(TRIM(au.raw_user_meta_data->>'picture'), '')
+                                   )
+                                   FROM auth.users au
+                                   WHERE au.id = p.id
+                                   LIMIT 1
+                               ),
+                               (
+                                   SELECT NULLIF(TRIM(c.custom_layout->>'reporter_image'), '')
+                                   FROM public.clippings c
+                                   WHERE c.user_id = p.id
+                                     AND COALESCE(TRIM(c.custom_layout->>'reporter_image'), '') <> ''
+                                     AND COALESCE(c.custom_layout->>'reporter_image', '') <> '[inline-data-uri]'
+                                   ORDER BY c.created_at DESC
+                                   LIMIT 1
+                               ),
                                ''
                            )
                        END AS resolved_avatar_url
@@ -587,7 +637,7 @@ def identify_reporter_by_phone(raw_phone: str) -> Dict[str, Any]:
                 END
                 LIMIT 1;
                 """,
-                [last_10, last_10],
+                [last_10, last_10, last_10],
             )
             prow = cursor.fetchone()
 
